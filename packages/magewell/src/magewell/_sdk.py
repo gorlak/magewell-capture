@@ -9,6 +9,7 @@ subset needed to probe a device before capture starts:
     MWGetChannelInfo                                (device identification)
     MWGetVideoSignalStatus                          (video input signal)
     MWGetAudioSignalStatus                          (audio input signal)
+    MWGetInputSpecificStatus                        (HDMI link details)
 
 All type widths, struct layouts, and prototypes are mirrored verbatim from the
 vendored SDK 3.3.1.1515 headers (see DECISIONS.md):
@@ -90,6 +91,25 @@ class VideoFrameType(IntEnum):
     FRAME_3D_SIDE_BY_SIDE_HALF = 0x04
 
 
+class VideoInputType(IntEnum):
+    """MWCAP_VIDEO_INPUT_TYPE."""
+    NONE = 0x00
+    HDMI = 0x01
+    VGA = 0x02
+    SDI = 0x04
+    COMPONENT = 0x08
+    CVBS = 0x10
+    YC = 0x20
+
+
+class HDMIPixelEncoding(IntEnum):
+    """HDMI_PXIEL_ENCODING (sic, MWHDMIPackets.h)."""
+    RGB_444 = 0
+    YUV_422 = 1
+    YUV_444 = 2
+    YUV_420 = 3
+
+
 # ---------------------------------------------------------------------------
 # Structs (byte-packed, mirrored from headers — #pragma pack(1))
 # ---------------------------------------------------------------------------
@@ -165,6 +185,57 @@ class MWCAP_AUDIO_SIGNAL_STATUS(ctypes.Structure):
 
 
 SIZEOF_AUDIO_SIGNAL_STATUS = 33
+
+
+class MWCAP_HDMI_SPECIFIC_STATUS(ctypes.Structure):
+    """HDMI arm of the input-specific status union (MWCaptureExtension.h).
+
+    Field order and widths follow the header. The flag at offset 1 is the
+    link-encryption flag (``True`` when the incoming HDMI link is encrypted).
+    ``videoTiming`` (MWCAP_HDMI_VIDEO_TIMING, 35 bytes) is kept raw — not used.
+    """
+    _pack_ = 1
+    _fields_ = [
+        ("bHDMIMode", ctypes.c_bool),
+        ("bEncrypted", ctypes.c_bool),
+        ("byBitDepth", ctypes.c_ubyte),
+        ("pixelEncoding", ctypes.c_int),
+        ("byVIC", ctypes.c_ubyte),
+        ("bITContent", ctypes.c_bool),
+        ("b3DFormat", ctypes.c_bool),
+        ("by3DStructure", ctypes.c_ubyte),
+        ("bySideBySideHalfSubSampling", ctypes.c_ubyte),
+        ("videoTiming", ctypes.c_ubyte * 35),
+    ]
+
+
+SIZEOF_HDMI_SPECIFIC_STATUS = 47
+
+# Largest union arm is MWCAP_COMPONENT_SPECIFIC_STATUS (56 bytes); we only
+# decode the HDMI arm but must allocate the full union.
+_SIZEOF_INPUT_STATUS_UNION = 56
+
+
+class _MWCAP_INPUT_STATUS_UNION(ctypes.Union):
+    _pack_ = 1
+    _fields_ = [
+        ("hdmiStatus", MWCAP_HDMI_SPECIFIC_STATUS),
+        ("_raw", ctypes.c_ubyte * _SIZEOF_INPUT_STATUS_UNION),
+    ]
+
+
+class MWCAP_INPUT_SPECIFIC_STATUS(ctypes.Structure):
+    """Input-specific status (MWCaptureExtension.h). Sizes verified against
+    the vendored headers with gcc: 61 bytes total, union at offset 5."""
+    _pack_ = 1
+    _fields_ = [
+        ("bValid", ctypes.c_bool),
+        ("dwVideoInputType", ctypes.c_uint),
+        ("u", _MWCAP_INPUT_STATUS_UNION),
+    ]
+
+
+SIZEOF_INPUT_SPECIFIC_STATUS = 61
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +330,7 @@ class Signal:
 
     def __str__(self) -> str:
         if not self.locked:
-            return f"<{self.state.name}>"
+            return f"<{_enum_name(self.state)}>"
         scan = "i" if self.interlaced else "p"
         return f"{self.width}x{self.height}{scan}{self.fps:g}"
 
@@ -303,6 +374,44 @@ class AudioSignal:
         if not self.sample_rate:
             return "<no audio>"
         return f"{self.sample_rate}Hz/{self.bits_per_sample}bit {'LPCM' if self.lpcm else 'compressed'}"
+
+
+@dataclass(frozen=True)
+class InputStatus:
+    """Decoded input-specific status. The HDMI fields are only meaningful when
+    ``valid`` is true and ``input_type`` is HDMI."""
+    valid: bool
+    input_type: VideoInputType | int
+    hdmi_mode: bool = False          # False = DVI signalling
+    link_encrypted: bool = False
+    bit_depth: int = 0
+    pixel_encoding: HDMIPixelEncoding | int = HDMIPixelEncoding.RGB_444
+    vic: int = 0
+    it_content: bool = False
+
+    @property
+    def is_hdmi(self) -> bool:
+        return self.valid and self.input_type == VideoInputType.HDMI
+
+    def __str__(self) -> str:
+        if not self.valid:
+            return "<no input>"
+        if not self.is_hdmi:
+            return f"<{_enum_name(self.input_type)}>"
+        return (f"{'HDMI' if self.hdmi_mode else 'DVI'} "
+                f"{_enum_name(self.pixel_encoding)} {self.bit_depth}-bit VIC {self.vic}"
+                f"{' encrypted' if self.link_encrypted else ''}")
+
+
+def _enum_name(value) -> str:
+    return value.name if isinstance(value, IntEnum) else str(int(value))
+
+
+def _try_enum(enum_cls, value: int):
+    try:
+        return enum_cls(value)
+    except ValueError:
+        return int(value)
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +461,11 @@ def _bind() -> ctypes.CDLL:
     lib.MWGetAudioSignalStatus.restype = ctypes.c_int
     lib.MWGetAudioSignalStatus.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(MWCAP_AUDIO_SIGNAL_STATUS)
+    ]
+    # input-specific (HDMI link) status
+    lib.MWGetInputSpecificStatus.restype = ctypes.c_int
+    lib.MWGetInputSpecificStatus.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(MWCAP_INPUT_SPECIFIC_STATUS)
     ]
     return lib
 
@@ -410,31 +524,20 @@ def channel_count() -> int:
         return int(lib.MWGetChannelCount())
 
 
-def read_signal(index: int = 0) -> Signal:
-    """Read the live video input-signal status for channel *index*."""
-    with _Instance() as lib:
-        handle = _open_channel(lib, index)
-        try:
-            vss = MWCAP_VIDEO_SIGNAL_STATUS()
-            rc = lib.MWGetVideoSignalStatus(handle, ctypes.byref(vss))
-            if rc != MW_SUCCEEDED:
-                raise MWError(
-                    f"MWGetVideoSignalStatus failed (MW_RESULT={rc})"
-                )
-        finally:
-            lib.MWCloseChannel(handle)
+# --- decoders (raw ctypes struct → frozen dataclass) ---
 
-    state = SignalState(vss.state)
+def _decode_video_signal(vss: MWCAP_VIDEO_SIGNAL_STATUS) -> Signal:
+    state = _try_enum(SignalState, vss.state)
     dur = int(vss.dwFrameDuration)
     fps = round(10_000_000 / dur, 3) if dur else 0.0
 
     # When the signal is not locked the struct fields contain garbage —
     # only parse enum fields if we have a valid signal.
     if state is SignalState.LOCKED:
-        color_format = VideoColorFormat(vss.colorFormat)
-        quant_range = VideoQuantizationRange(vss.quantRange)
-        sat_range = VideoSaturationRange(vss.satRange)
-        frame_type = VideoFrameType(vss.frameType)
+        color_format = _try_enum(VideoColorFormat, vss.colorFormat)
+        quant_range = _try_enum(VideoQuantizationRange, vss.quantRange)
+        sat_range = _try_enum(VideoSaturationRange, vss.satRange)
+        frame_type = _try_enum(VideoFrameType, vss.frameType)
     else:
         color_format = VideoColorFormat.UNKNOWN
         quant_range = VideoQuantizationRange.UNKNOWN
@@ -458,18 +561,7 @@ def read_signal(index: int = 0) -> Signal:
     )
 
 
-def read_channel_info(index: int = 0) -> ChannelInfo:
-    """Read device/channel identification for channel *index*."""
-    with _Instance() as lib:
-        handle = _open_channel(lib, index)
-        try:
-            ci = MWCAP_CHANNEL_INFO()
-            rc = lib.MWGetChannelInfo(handle, ctypes.byref(ci))
-            if rc != MW_SUCCEEDED:
-                raise MWError(f"MWGetChannelInfo failed (MW_RESULT={rc})")
-        finally:
-            lib.MWCloseChannel(handle)
-
+def _decode_channel_info(ci: MWCAP_CHANNEL_INFO) -> ChannelInfo:
     return ChannelInfo(
         family=FamilyID(ci.wFamilyID),
         product_id=int(ci.wProductID),
@@ -486,20 +578,7 @@ def read_channel_info(index: int = 0) -> ChannelInfo:
     )
 
 
-def read_audio_signal(index: int = 0) -> AudioSignal:
-    """Read the live audio input-signal status for channel *index*."""
-    with _Instance() as lib:
-        handle = _open_channel(lib, index)
-        try:
-            ass = MWCAP_AUDIO_SIGNAL_STATUS()
-            rc = lib.MWGetAudioSignalStatus(handle, ctypes.byref(ass))
-            if rc != MW_SUCCEEDED:
-                raise MWError(
-                    f"MWGetAudioSignalStatus failed (MW_RESULT={rc})"
-                )
-        finally:
-            lib.MWCloseChannel(handle)
-
+def _decode_audio_signal(ass: MWCAP_AUDIO_SIGNAL_STATUS) -> AudioSignal:
     return AudioSignal(
         channels_valid=int(ass.wChannelValid),
         lpcm=ass.bLPCM,
@@ -508,3 +587,148 @@ def read_audio_signal(index: int = 0) -> AudioSignal:
         channel_status_valid=ass.bChannelStatusValid,
         channel_status_raw=bytes(ass.channelStatus),
     )
+
+
+def _decode_input_status(iss: MWCAP_INPUT_SPECIFIC_STATUS) -> InputStatus:
+    input_type = _try_enum(VideoInputType, iss.dwVideoInputType)
+    if not iss.bValid or input_type != VideoInputType.HDMI:
+        # Union contents are garbage unless the input is a valid HDMI signal.
+        return InputStatus(valid=bool(iss.bValid), input_type=input_type)
+    hdmi = iss.u.hdmiStatus
+    return InputStatus(
+        valid=True,
+        input_type=input_type,
+        hdmi_mode=hdmi.bHDMIMode,
+        link_encrypted=hdmi.bEncrypted,
+        bit_depth=int(hdmi.byBitDepth),
+        pixel_encoding=_try_enum(HDMIPixelEncoding, hdmi.pixelEncoding),
+        vic=int(hdmi.byVIC),
+        it_content=hdmi.bITContent,
+    )
+
+
+# --- raw queries on an open handle ---
+
+def _query(lib: ctypes.CDLL, handle, fn_name: str, struct_cls):
+    out = struct_cls()
+    rc = getattr(lib, fn_name)(handle, ctypes.byref(out))
+    if rc != MW_SUCCEEDED:
+        raise MWError(f"{fn_name} failed (MW_RESULT={rc})")
+    return out
+
+
+def _one_shot(index: int, fn_name: str, struct_cls):
+    with _Instance() as lib:
+        handle = _open_channel(lib, index)
+        try:
+            return _query(lib, handle, fn_name, struct_cls)
+        except MWError as exc:
+            raise MWError(
+                f"{exc}; another process may be holding the channel open "
+                f"(e.g. a running capture monitor — see Channel), or the HID "
+                f"interface is not accessible ({_SETUP_HINT})"
+            ) from None
+        finally:
+            lib.MWCloseChannel(handle)
+
+
+def read_signal(index: int = 0) -> Signal:
+    """Read the live video input-signal status for channel *index*."""
+    return _decode_video_signal(
+        _one_shot(index, "MWGetVideoSignalStatus", MWCAP_VIDEO_SIGNAL_STATUS))
+
+
+def read_channel_info(index: int = 0) -> ChannelInfo:
+    """Read device/channel identification for channel *index*."""
+    return _decode_channel_info(
+        _one_shot(index, "MWGetChannelInfo", MWCAP_CHANNEL_INFO))
+
+
+def read_audio_signal(index: int = 0) -> AudioSignal:
+    """Read the live audio input-signal status for channel *index*."""
+    return _decode_audio_signal(
+        _one_shot(index, "MWGetAudioSignalStatus", MWCAP_AUDIO_SIGNAL_STATUS))
+
+
+def read_input_status(index: int = 0) -> InputStatus:
+    """Read the input-specific (HDMI link) status for channel *index*."""
+    return _decode_input_status(
+        _one_shot(index, "MWGetInputSpecificStatus", MWCAP_INPUT_SPECIFIC_STATUS))
+
+
+class Channel:
+    """A channel held open for repeated queries (e.g. polling once a second).
+
+    The one-shot ``read_*`` functions initialise the SDK, enumerate, open and
+    close on every call; on the USB Capture HDMI Gen2 each of those steps
+    except the open makes the kernel re-bind the device's HID interface and
+    log it. A held handle polls without that churn.
+
+    While a Channel is open, *other processes* cannot query the device: their
+    channel opens succeed but every query returns MW_FAILED. Queries from the
+    same process keep working.
+
+    Not thread-safe — use one thread per Channel. ::
+
+        with magewell.Channel() as ch:
+            sig = ch.signal()
+    """
+
+    def __init__(self, index: int = 0) -> None:
+        self._index = index
+        self._lib: ctypes.CDLL | None = None
+        self._handle = None
+
+    @property
+    def is_open(self) -> bool:
+        return self._handle is not None
+
+    def open(self) -> "Channel":
+        if self._handle is not None:
+            return self
+        instance = _Instance()
+        lib = instance.__enter__()
+        try:
+            self._handle = _open_channel(lib, self._index)
+        except BaseException:
+            instance.__exit__(None, None, None)
+            raise
+        self._lib = lib
+        return self
+
+    def close(self) -> None:
+        if self._handle is None:
+            return
+        try:
+            self._lib.MWCloseChannel(self._handle)
+        finally:
+            self._handle = None
+            self._lib.MWCaptureExitInstance()
+            self._lib = None
+
+    def __enter__(self) -> "Channel":
+        return self.open()
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def _query(self, fn_name: str, struct_cls):
+        if self._handle is None:
+            raise MWError("channel is not open")
+        return _query(self._lib, self._handle, fn_name, struct_cls)
+
+    def signal(self) -> Signal:
+        return _decode_video_signal(
+            self._query("MWGetVideoSignalStatus", MWCAP_VIDEO_SIGNAL_STATUS))
+
+    def audio_signal(self) -> AudioSignal:
+        return _decode_audio_signal(
+            self._query("MWGetAudioSignalStatus", MWCAP_AUDIO_SIGNAL_STATUS))
+
+    def input_status(self) -> InputStatus:
+        return _decode_input_status(
+            self._query("MWGetInputSpecificStatus", MWCAP_INPUT_SPECIFIC_STATUS))
+
+    def channel_info(self) -> ChannelInfo:
+        return _decode_channel_info(
+            self._query("MWGetChannelInfo", MWCAP_CHANNEL_INFO))

@@ -509,6 +509,181 @@ flat key/value table. Reasoning:
   it but is never required. `/view` always shows the player; the metadata table
   appears only if the `.json` exists.
 
+### Preview robustness (2026-12-17)
+
+**Problem.** The browser preview only worked for a page that was already
+open when the *first* capture after a monitor restart began. Verified against
+the running monitor with a late-joining WebSocket client:
+
+- The broadcaster cached its "init segment" as the first raw 64 KB pipe read
+  of the process's first capture, and never reset it. ffmpeg's first write
+  happened to be the bare 28-byte `ftyp`, so late joiners never received a
+  `moov` and MSE could not decode anything.
+- Every later message was a raw pipe read, so a late joiner's data started
+  mid-`mdat`.
+- The page built its player once per load (`wsSetup`) and never reconnected
+  after a capture ended and a new one began.
+
+Page refreshes could not help: a refresh is a late joiner.
+
+**Design** (`scripts/preview_stream.py`):
+
+- The pipe is split into top-level MP4 boxes (`Mp4BoxSplitter`). The init
+  segment is everything up to and including `moov`; each message after it is
+  exactly one `moof`+`mdat` fragment. With `frag_keyframe`, every fragment
+  starts on a keyframe, so a late joiner can begin at any fragment.
+- One WebSocket connection carries one stream. `StreamBroadcaster.reset()` runs
+  whenever ffmpeg starts or stops: it forgets the init segment and disconnects
+  every viewer. The page rebuilds its MediaSource on every new connection,
+  and reconnects with backoff on close, decoder error, or a stall.
+- Each viewer has its own backlog and writer task, so the pipe reader never
+  awaits a socket. This replaces the 2 s per-client send timeout described
+  under "stop_ffmpeg stdout drain race".
+- **A preview drops video rather than queuing it.** A viewer may have at most
+  2 fragments waiting. When another arrives, the waiting ones are discarded
+  and the viewer jumps to the newest; the init segment is never discarded.
+  The first version queued up to 10 fragments, which turned a momentary
+  network slowdown into many seconds of growing preview delay ("stuck in the
+  stream"). Discarded fragments are counted in `stream.skipped`.
+- **Live edge, in the page.** Video arrives in whole ~1 s fragments, so the
+  buffer ahead of the playhead is a sawtooth that drops by about 1 s between
+  arrivals. A 250 ms timer keeps the playhead clear of the edge:
+  - On join, or across a skipped gap, it waits for 1.5 s of buffer, then
+    jumps in 1.5 s behind the newest video.
+  - When less than 0.3 s is buffered, it pauses and rebuffers to 1.5 s.
+  - When more than 3 s behind, it catches up to 1.5 s. These seeks stay
+    rate-limited to one per 2 s, because frequent seeks stall the iOS decoder.
+
+  Two bugs in the first version made this necessary. The catch-up check ran
+  in the message handler right after `appendBuffer`, when
+  `sourceBuffer.updating` is always true, so it never fired. And it aimed
+  0.3 s behind the newest video, which is less than one fragment.
+
+  Measured in headless Firefox with a real-time synthetic stream:
+  - **Before:** the steady-state buffer ran down to 0.10 s before each
+    arrival.
+  - **After:** it stays between 0.79 and 1.77 s, and playback starts 1.6 s
+    after page load.
+  - **Hiccup test:** a 4 s main-thread freeze recovers with one catch-up
+    seek within a second, then plays smoothly with zero rebuffers.
+- **Played media kept: 4–8 s (2026-12-18).** Game footage pushes the preview
+  to about 72 Mbps, roughly 9 MB per 1 s fragment (measured on the live
+  stream), because the preview encode uses the recording's settings. At that
+  rate, the first version's 30 s of played media was about 270 MB. That is
+  more than browsers will buffer, and Safari only evicts media more than 30 s
+  behind the playhead on its own. The page now trims to 4 s behind the
+  playhead whenever it holds more than 8 s. Measured: at most 8.8 s kept, in
+  Firefox on the live game stream. The STREAM row shows the preview bitrate.
+- **Playback watchdog (2026-12-18).** WebSocket messages arriving does not
+  mean video is playing. A browser can keep accepting fragments while the
+  picture is frozen.
+  - The page checks whether `currentTime` advances by normal playback.
+    Seeks don't count as progress.
+  - If it doesn't advance for 4 s while fragments keep arriving and the page
+    is visible, the page jumps to the live edge.
+  - At 8 s it rebuilds the player, as a page reload would.
+  - If the browser refuses unmuted `play()` (`NotAllowedError`), the page
+    falls back to muted playback instead of staying frozen.
+
+  Fault test on the live game stream: `play()` was made a no-op and the
+  video paused. The page jumped to the live edge at about 4 s, rebuilt at
+  about 9 s, and was playing again about 3 s later.
+- **Player event log (2026-12-18).** The page POSTs to `/api/player-event`
+  on player start, stall, rebuild (with its reason), full buffer, and refused
+  `play()`. The server logs each event as one line,
+  `[player <ip>] <event> {json}`, with the user agent and the player's state:
+  - `currentTime` and buffered ranges
+  - `readyState` and the MediaSource state
+  - frames decoded and dropped
+  - the queue and the age of the last message
+
+  Read the events with `journalctl -u magewell-capture | grep '\[player'`.
+  The service's stdout is line-buffered. Block-buffered, it reached the
+  journal minutes late, stamped with the flush time and out of order.
+- **Open (2026-12-18):** the preview stopped "after a while" in the user's
+  browser while the server kept streaming to it (1 viewer, 0 skipped). The
+  stop didn't reproduce in Firefox, either on the same live game stream
+  (3+ minutes) or on a real-time replay of the session it happened in
+  (4 minutes). The watchdog recovers from a stop, and the event log is there
+  to identify the cause.
+- A box declaring size 0 ("to end of file") is treated as stream corruption.
+  ffmpeg writes one when it could not cut a fragment for a long time (for
+  example, video stopped while audio continued); it cannot be streamed.
+
+Regression test: `tests/test_preview_stream.py::test_late_joiner_payload_decodes`
+feeds real ffmpeg output to the broadcaster and checks that ffprobe can decode
+exactly what a mid-stream viewer received.
+
+### Signal diagnostics (2026-12-17)
+
+`scripts/diagnostics.py` adds two independent views of what the card is
+receiving. Both are shown on the page and served at `GET /api/signal`, and
+both are included in every `/api/status` response.
+
+- **SDK view** (`SignalPoller`): lock state and timing, HDMI vs DVI, link
+  encryption flag, bit depth, pixel encoding, VIC, and audio format. The link
+  fields come from `MWGetInputSpecificStatus` (struct layout verified with gcc
+  against the vendored headers: 61 bytes, union at offset 5). These are polled
+  once a second in every state, so the index page shows the input before
+  anything is started.
+- **Stream view** (`StreamAnalyzer`): every 2 s, the newest preview fragment
+  is decoded by ffmpeg. This yields brightness min/max/avg, audio peak, and a
+  JPEG still (`GET /api/snapshot.jpg`).
+  - "Black" means Y max ≤ 24 on the 8-bit scale, where limited-range black
+    is 16.
+  - "Silent" means peak ≤ -80 dB; AAC digital silence measures -91 dB.
+  - The still is decoded on the server, so it separates "the input is black"
+    from "the browser player is broken".
+
+**SDK handle findings** (measured on the USB Capture HDMI Gen2):
+
+- `MWCaptureInitInstance`, `MWRefreshDevice` and `MWCloseChannel` each make
+  the kernel re-bind the device's HID interface and log it.
+  - A one-shot `read_*` call costs about 3 kernel log lines.
+  - Polling once a second that way would write about 260k lines a day.
+  - Queries on a handle that stays open log nothing.
+- While one process holds a channel open, other processes can still open it,
+  but every query from them returns `MW_FAILED`. A second open in the same
+  process works.
+- Therefore the monitor owns the SDK for its lifetime through one held
+  `magewell.Channel`, on a dedicated thread. The capture-start probe goes
+  through that handle. External tools should use `GET /api/signal`. SDK tests
+  that touch the device carry the `device` marker, so the
+  `not device` tier does not fail while the monitor runs.
+
+### Monitor mode and the video-stall watchdog (2026-12-17)
+
+**Monitor mode** (`INDEX → MONITORING`, `POST /api/monitor/start`):
+
+- Runs the preview output alone: one NVENC session and no session file. It's
+  for checking signal paths and cabling without accumulating sessions.
+- `POST /api/start` from MONITORING switches straight to a capture.
+- Only one program can read the V4L2 device at a time, so the switch causes a
+  brief gap.
+
+**Observed failure:**
+
+- While a source was swapped mid-capture (1080p60 → 1360×768p60), the UVC
+  stream died. The kernel logged `uvcvideo: Non-zero status (-32)`, then
+  `(-71)`, in the video completion handler.
+- ffmpeg then blocked forever in its V4L2 read. It neither exited nor wrote
+  anything, and the capture silently stopped. The session-file stall
+  detector warned, but nothing else reacted.
+
+**Watchdog** (`AppContext._video_stall_seconds`):
+
+- A stall means no preview fragment for `STALL_SECONDS` (20 s) while the SDK
+  reports a locked input, or while the SDK is unavailable.
+- No signal is not a stall: it's not a pipeline fault, and restarting would
+  just loop.
+- Monitor mode: stop and restart ffmpeg with backoff (2 s doubling to 30 s,
+  reset after 60 s of healthy running). An unexpected ffmpeg exit is
+  handled the same way.
+- Capture mode: a live `stream.stalled_s` in status, a page alert, and one
+  session warning per stall. **Captures are not restarted automatically.** The
+  session file and its marks belong to that ffmpeg run, and whether to roll
+  over to a new session is an open decision.
+
 ## Known issues / watch-for
 
 - **SDK device access needs a udev rule (USB node + hidraw).** The SDK opens the
@@ -537,6 +712,14 @@ flat key/value table. Reasoning:
 - Power instability in TV room (slow POST) → consider UPS / line conditioning.
 - Use rear Intel xHCI USB 3.0 ports.
 - DV-timings detection N/A (UVC scaler) — detection is via the SDK.
+- **UVC stream can die when the source changes mode mid-capture.** Observed:
+  `uvcvideo ... Non-zero status (-32)` / `(-71)`, after which ffmpeg hangs in
+  its V4L2 read. Monitor mode restarts on its own. A capture shows a
+  "video stalled" alert and must be completed or aborted.
+- **monitor.py holds the SDK channel while it runs.** Other processes' SDK
+  queries return `MW_FAILED` meanwhile. This includes `capture.py`'s probe,
+  which then falls back to 1080p60, and the `device`-marked SDK tests. Read
+  `GET /api/signal` instead, or stop the monitor first.
 
 ## Capture test results (2026-05-21)
 

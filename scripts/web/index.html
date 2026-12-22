@@ -161,6 +161,61 @@
   #complete-btn { background: #16a34a; color: #fff; }
   #complete-btn:hover:not(:disabled) { background: #22c55e; }
 
+  /* ---- capture vs monitor mode (same page) ---- */
+  #page-capturing.mode-monitor .capture-only { display: none !important; }
+  #page-capturing:not(.mode-monitor) .monitor-only { display: none !important; }
+  #status-badge.monitor { background: rgba(37,99,235,.85); color: #fff; }
+  #stop-monitor-btn {
+    position: absolute; top: 16px; left: 16px;
+    background: rgba(55,65,81,.85); color: #ddd;
+    font-size: 12px; padding: 6px 14px; letter-spacing: 0; border-radius: 4px;
+  }
+  #stop-monitor-btn:hover { background: rgba(75,85,99,.9); }
+  #capture-btn { flex: 2; background: #dc2626; color: #fff; }
+  #capture-btn:hover { background: #ef4444; }
+  #warnings-banner.note { background: rgba(30,64,175,.95); }
+
+  /* ---- signal diagnostics ---- */
+  #diag {
+    position: absolute; top: 56px; left: 16px; z-index: 2;
+    max-width: min(440px, calc(100% - 32px));
+    background: rgba(0,0,0,.75); border-radius: 6px; padding: 6px 10px;
+    font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; color: #cbd5e1;
+  }
+  #diag-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  #diag-toggle {
+    background: none; border: 1px solid #334155; color: #94a3b8; border-radius: 3px;
+    font-size: 11px; font-weight: 600; padding: 2px 8px;
+    letter-spacing: 0; text-transform: none;
+  }
+  #diag-toggle:hover { border-color: #64748b; color: #e2e8f0; }
+  .chip { padding: 0 7px; border-radius: 3px; font-size: 11px; font-weight: 700; }
+  .chip.bad  { background: #b91c1c; color: #fff; }
+  .chip.warn { background: #b45309; color: #fff; }
+  .chip.ok   { background: #14532d; color: #bbf7d0; }
+  #diag-body { margin-top: 6px; }
+  .diag-row { display: grid; grid-template-columns: 62px 1fr; gap: 8px; }
+  .diag-k { color: #64748b; }
+  .diag-v .bad { color: #f87171; font-weight: 700; }
+  .diag-v .dim { color: #64748b; }
+  .diag-v .warn { color: #fbbf24; }
+  #diag-snap {
+    display: block; margin-top: 6px; width: 100%; max-width: 320px;
+    border-radius: 3px; background: #000;
+  }
+  #diag-snap-label { color: #64748b; font-size: 11px; margin-top: 2px; }
+  #index-signal {
+    width: 100%; max-width: 760px; margin-top: -16px;
+    font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; color: #94a3b8;
+  }
+  #index-signal .chips { display: flex; gap: 6px; margin-bottom: 4px; }
+  #btn-monitor {
+    flex-shrink: 0; background: #334155; color: #e2e8f0;
+    font-size: 14px; padding: 8px 20px;
+  }
+  #btn-monitor:hover { background: #475569; }
+  #btn-monitor:disabled { background: #1e293b; color: #475569; }
+
   /* ---- FINALIZING ---- */
   #page-finalizing {
     align-items: center;
@@ -217,11 +272,13 @@
   <h1>Capture Monitor</h1>
   <div id="start-row">
     <button id="btn-start">Start Capture</button>
+    <button id="btn-monitor" title="Preview and signal diagnostics without recording">Monitor</button>
     <div id="disk-bar-wrap">
       <div id="disk-label"></div>
       <div id="disk-track"><div id="disk-fill"></div></div>
     </div>
   </div>
+  <div id="index-signal"></div>
   <div id="file-list">
     <div class="file-section" id="sessions-section">
       <div class="section-header">
@@ -240,24 +297,37 @@
   </div>
 </div>
 
-<!-- CAPTURING -->
+<!-- CAPTURING and MONITORING (same page; .mode-monitor switches the controls) -->
 <div id="page-capturing" class="page">
   <div id="video-container">
     <video id="player" muted autoplay playsinline disableRemotePlayback></video>
     <div id="status-badge" class="standby">STANDBY</div>
-    <button id="abort-btn">Abort</button>
+    <button id="abort-btn" class="capture-only">Abort</button>
+    <button id="stop-monitor-btn" class="monitor-only">Stop</button>
+    <div id="diag">
+      <div id="diag-head">
+        <button id="diag-toggle" aria-expanded="true">Signal</button>
+        <span id="diag-chips"></span>
+      </div>
+      <div id="diag-body">
+        <div id="diag-rows"></div>
+        <img id="diag-snap" alt="Latest decoded frame" hidden>
+        <div id="diag-snap-label" hidden>decoded on the server — independent of this player</div>
+      </div>
+    </div>
     <div id="timecode">
       <span id="elapsed">00:00:00</span>
-      <span id="rec-elapsed"></span>
+      <span id="rec-elapsed" class="capture-only"></span>
     </div>
-    <span id="recording-count"></span>
+    <span id="recording-count" class="capture-only"></span>
     <div id="ws-error">Connecting to stream...</div>
   </div>
   <div id="warnings-banner"></div>
   <div id="controls">
     <button id="mute-btn">Unmute</button>
-    <button id="record-btn" class="standby">Record</button>
-    <button id="complete-btn" disabled>Complete</button>
+    <button id="record-btn" class="standby capture-only">Record</button>
+    <button id="complete-btn" class="capture-only" disabled>Complete</button>
+    <button id="capture-btn" class="monitor-only">Start Capture</button>
   </div>
 </div>
 
@@ -281,14 +351,18 @@
   'use strict';
 
   // ---- element refs ----
+  var pageCapturing = document.getElementById('page-capturing');
   var pages = {
     INDEX:      document.getElementById('page-index'),
-    CAPTURING:  document.getElementById('page-capturing'),
+    CAPTURING:  pageCapturing,
+    MONITORING: pageCapturing,
     FINALIZING: document.getElementById('page-finalizing'),
   };
 
   // INDEX
   var btnStart               = document.getElementById('btn-start');
+  var btnMonitor             = document.getElementById('btn-monitor');
+  var indexSignal            = document.getElementById('index-signal');
   var diskLabel              = document.getElementById('disk-label');
   var diskFill               = document.getElementById('disk-fill');
   var sessionsList           = document.getElementById('sessions-list');
@@ -308,6 +382,18 @@
   var recCountEl   = document.getElementById('recording-count');
   var completeBtn  = document.getElementById('complete-btn');
   var abortBtn     = document.getElementById('abort-btn');
+
+  // MONITORING (shares the CAPTURING page)
+  var stopMonitorBtn = document.getElementById('stop-monitor-btn');
+  var captureBtn     = document.getElementById('capture-btn');
+
+  // signal diagnostics
+  var diagToggle   = document.getElementById('diag-toggle');
+  var diagChips    = document.getElementById('diag-chips');
+  var diagBody     = document.getElementById('diag-body');
+  var diagRows     = document.getElementById('diag-rows');
+  var diagSnap     = document.getElementById('diag-snap');
+  var diagSnapLbl  = document.getElementById('diag-snap-label');
 
   // FINALIZING
   var btnFinBack      = document.getElementById('btn-fin-back');
@@ -330,37 +416,46 @@
   // ---- state ----
   var currentPage = 'INDEX';
   var sessionState = 'STANDBY';
-  var wsSetup = false;
+  // player: one WebSocket connection = one stream = one MediaSource
   var mediaSource = null;
   var sourceBuffer = null;
+  var objectUrl = null;
   var queue = [];
-  var appending = false;
   var ws = null;
+  var streamGen = 0;          // bumped on every teardown; stale callbacks check it
+  var restartTimer = null;
+  var streamStartedAt = 0;
+  var lastMsgAt = 0;
+  var restartDelay = 1000;
+  var liveTimer = null;
+  var playerStats = { stalls: 0, catchUps: 0 };
+  var chosenCodec = null;
   var pollTimer = null;
   var lastSessions = [];
   var lastRecordings = [];
   var lastSeek = 0;
 
   // ---- page switching ----
+  function isStreaming(name) { return name === 'CAPTURING' || name === 'MONITORING'; }
+
   function showPage(name) {
     if (currentPage === name) return;
+    var prev = currentPage;
     Object.keys(pages).forEach(function(k) {
       pages[k].classList.remove('active');
     });
     if (pages[name]) pages[name].classList.add('active');
+    pageCapturing.classList.toggle('mode-monitor', name === 'MONITORING');
     currentPage = name;
 
-    if (name === 'CAPTURING' && !wsSetup) {
-      wsSetup = true;
-      initPlayer();
-    }
-    if (name !== 'CAPTURING' && ws) {
-      ws.close();
-      ws = null;
-    }
+    // A new streaming page (including monitor → capture) is a new server
+    // stream: always start a fresh player for it.
+    if (isStreaming(name)) startStream();
+    else if (isStreaming(prev)) stopStream();
+    applyDiagCollapsed();
 
     clearInterval(pollTimer);
-    var interval = name === 'CAPTURING' ? 500 : name === 'FINALIZING' ? 500 : 2000;
+    var interval = isStreaming(name) || name === 'FINALIZING' ? 500 : 2000;
     pollTimer = setInterval(pollStatus, interval);
   }
 
@@ -372,6 +467,9 @@
     if (data.state === 'INDEX') {
       showPage('INDEX');
       updateIndex(data);
+    } else if (data.state === 'MONITORING') {
+      showPage('MONITORING');
+      updateMonitoring(data);
     } else if (data.state === 'CAPTURING') {
       showPage('CAPTURING');
       updateCapturing(data);
@@ -384,6 +482,19 @@
   pollStatus();
   pollTimer = setInterval(pollStatus, 2000);
 
+  // Called with every /api/status response while a streaming page is shown.
+  function checkPlayerHealth(data) {
+    if (!isStreaming(currentPage) || restartTimer) return;
+    var st = data.stream;
+    var now = Date.now();
+    // The server is producing video but this player has received nothing for
+    // a while (e.g. a half-open socket): start over.
+    if (st && st.last_fragment_age_s !== null && st.last_fragment_age_s < 3 &&
+        now - streamStartedAt > 8000 && now - (lastMsgAt || streamStartedAt) > 8000) {
+      scheduleRestart('No video reaching this player.');
+    }
+  }
+
   // ---- INDEX ----
   function fmtBytes(b) {
     if (b >= 1e12) return (b / 1e12).toFixed(1) + ' TB';
@@ -394,6 +505,11 @@
   function updateIndex(data) {
     lastSessions   = data.sessions   || [];
     lastRecordings = data.recordings || [];
+
+    var model = diagModel(data);
+    indexSignal.innerHTML =
+      (model.chips.length ? '<div class="chips">' + chipsHtml(model.chips) + '</div>' : '') +
+      rowsHtml(model.rows);
 
     var disk = data.disk || {};
     if (disk.total && disk.total > 0) {
@@ -482,6 +598,29 @@
     if (data) pollStatus();
   });
 
+  btnMonitor.addEventListener('click', async function() {
+    btnMonitor.disabled = true;
+    var data = await apiPost('/api/monitor/start');
+    btnMonitor.disabled = false;
+    if (data) pollStatus();
+    else indexSignal.insertAdjacentHTML('afterbegin',
+      '<div class="chips"><span class="chip bad">Could not start monitor — see server log</span></div>');
+  });
+
+  stopMonitorBtn.addEventListener('click', async function() {
+    stopMonitorBtn.disabled = true;
+    await apiPost('/api/monitor/stop');
+    stopMonitorBtn.disabled = false;
+    pollStatus();
+  });
+
+  captureBtn.addEventListener('click', async function() {
+    captureBtn.disabled = true;
+    await apiPost('/api/start');
+    captureBtn.disabled = false;
+    pollStatus();
+  });
+
   // ---- CAPTURING ----
   function formatTime(secs) {
     var h = Math.floor(secs / 3600);
@@ -524,10 +663,28 @@
       var w = data.warnings;
       var prefix = w.length > 1 ? '[' + w.length + ' warnings] ' : '';
       warnBanner.textContent = 'WARNING: ' + prefix + w[w.length - 1];
+      warnBanner.className = '';
       warnBanner.style.display = 'block';
     } else {
       warnBanner.style.display = 'none';
     }
+    renderDiag(data);
+    checkPlayerHealth(data);
+  }
+
+  // ---- MONITORING ----
+  function updateMonitoring(data) {
+    badge.textContent = 'MONITOR';
+    badge.className = 'monitor';
+    if (data.restarts > 0 && data.note) {
+      warnBanner.textContent = 'Preview restarted ' + data.restarts + '× — ' + data.note;
+      warnBanner.className = 'note';
+      warnBanner.style.display = 'block';
+    } else {
+      warnBanner.style.display = 'none';
+    }
+    renderDiag(data);
+    checkPlayerHealth(data);
   }
 
   // timecode from video.currentTime (runs always)
@@ -536,11 +693,13 @@
     requestAnimationFrame(tickTimecode);
   })();
 
-  muteBtn.addEventListener('click', function() {
-    video.muted = !video.muted;
-    video.volume = 1.0;
-    muteBtn.textContent = video.muted ? 'Unmute' : 'Mute';
-  });
+  function setMuted(muted) {
+    video.muted = muted;
+    if (!muted) video.volume = 1.0;
+    muteBtn.textContent = muted ? 'Unmute' : 'Mute';
+  }
+
+  muteBtn.addEventListener('click', function() { setMuted(!video.muted); });
 
   recordBtn.addEventListener('click', async function() {
     var endpoint = sessionState === 'RECORDING' ? '/api/mark-out' : '/api/mark-in';
@@ -563,7 +722,7 @@
 
   // keyboard shortcut: space to toggle record
   document.addEventListener('keydown', function(e) {
-    if (e.code === 'Space' && e.target === document.body) {
+    if (e.code === 'Space' && e.target === document.body && currentPage === 'CAPTURING') {
       e.preventDefault();
       recordBtn.click();
     }
@@ -676,99 +835,519 @@
     finRecordings.innerHTML = html;
   }
 
-  // ---- WebSocket + MSE ----
-  function initPlayer() {
+  // ---- WebSocket + MSE player ----
+  // Protocol (see scripts/preview_stream.py): the first message on a
+  // connection is the init segment, every later message one whole fragment.
+  // One connection = one stream, so the player is rebuilt for every
+  // connection; the server closes the socket when the stream changes.
+  var CODECS = [
+    // hvc1 is Apple's preferred HEVC box tag and is tried first for iOS/iPadOS Safari.
+    // hev1 is the standard tag and works on desktop Safari and most other browsers.
+    'video/mp4; codecs="hvc1.2.4.L120.B0,mp4a.40.2"',
+    'video/mp4; codecs="hev1.2.4.L120.B0,mp4a.40.2"',
+    'video/mp4; codecs="hev1.1.6.L120.B0,mp4a.40.2"',
+    'video/mp4; codecs="hev1,mp4a.40.2"',
+  ];
+
+  function showStreamMsg(text) {
+    wsError.textContent = text;
+    wsError.style.display = 'block';
+  }
+
+  function stopStream() {
+    streamGen++;
+    clearTimeout(restartTimer);
+    restartTimer = null;
+    clearInterval(liveTimer);
+    liveTimer = null;
+    if (ws) {
+      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      try { ws.close(); } catch (e) {}
+      ws = null;
+    }
+    queue = [];
+    sourceBuffer = null;
+    mediaSource = null;
+    if (objectUrl) {
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(objectUrl);
+      objectUrl = null;
+    }
+  }
+
+  function scheduleRestart(reason) {
+    if (!isStreaming(currentPage)) return;
+    reportPlayer('restart', reason);   // before stopStream: log the failed player's state
+    // Back off if the last attempt failed quickly (e.g. a decoder that keeps
+    // rejecting the stream); reset once a stream has run for a while.
+    restartDelay = Date.now() - streamStartedAt < 10000 ? Math.min(restartDelay * 2, 10000) : 1000;
+    stopStream();
+    showStreamMsg(reason + ' Reconnecting in ' + Math.round(restartDelay / 1000) + ' s…');
+    restartTimer = setTimeout(function() {
+      restartTimer = null;
+      if (isStreaming(currentPage)) startStream();
+    }, restartDelay);
+  }
+
+  function startStream() {
+    stopStream();
+    var gen = streamGen;
+    streamStartedAt = Date.now();
+    lastMsgAt = 0;
+    playerStats = { stalls: 0, catchUps: 0 };
+    holding = true;
+    chosenCodec = null;
+    progressT = 0;
+    progressAt = Date.now();
+    nudged = false;
+    liveTimer = setInterval(function() {
+      checkProgress();
+      liveEdge();
+    }, 250);
+
     // iOS 17+ ships ManagedMediaSource instead of the standard MediaSource.
     // ManagedMediaSource requires disableRemotePlayback on the video element.
     var MS = window.ManagedMediaSource || window.MediaSource;
     if (!MS) {
-      wsError.textContent = 'MediaSource API not available. On iPhone/iPad, use Safari — Chrome and Firefox on iOS do not support it.';
+      showStreamMsg('MediaSource API not available. On iPhone/iPad, use Safari — Chrome and Firefox on iOS do not support it.');
       return;
     }
-
+    showStreamMsg('Connecting to stream…');
     mediaSource = new MS();
-    video.src = URL.createObjectURL(mediaSource);
+    objectUrl = URL.createObjectURL(mediaSource);
+    video.src = objectUrl;
 
     mediaSource.addEventListener('sourceopen', function() {
-      // hvc1 is Apple's preferred HEVC box tag and is tried first for iOS/iPadOS Safari.
-      // hev1 is the standard tag and works on desktop Safari and most other browsers.
-      var codecs = [
-        'video/mp4; codecs="hvc1.2.4.L120.B0,mp4a.40.2"',
-        'video/mp4; codecs="hev1.2.4.L120.B0,mp4a.40.2"',
-        'video/mp4; codecs="hev1.1.6.L120.B0,mp4a.40.2"',
-        'video/mp4; codecs="hev1,mp4a.40.2"',
-      ];
+      if (gen !== streamGen) return;
       var chosen = null;
-      for (var i = 0; i < codecs.length; i++) {
-        if (MS.isTypeSupported(codecs[i])) { chosen = codecs[i]; break; }
+      for (var i = 0; i < CODECS.length; i++) {
+        if (MS.isTypeSupported(CODECS[i])) { chosen = CODECS[i]; break; }
       }
       if (!chosen) {
-        wsError.textContent = 'HEVC not supported in this browser. On iPhone/iPad, use Safari — Chrome and Firefox on iOS do not support MediaSource.';
+        showStreamMsg('HEVC not supported in this browser. On iPhone/iPad, use Safari — Chrome and Firefox on iOS do not support MediaSource.');
         return;
       }
-      sourceBuffer = mediaSource.addSourceBuffer(chosen);
+      try {
+        sourceBuffer = mediaSource.addSourceBuffer(chosen);
+      } catch (e) {
+        scheduleRestart('Player error (' + e.name + ').');
+        return;
+      }
+      chosenCodec = chosen;
+      reportPlayer('start');
       sourceBuffer.mode = 'segments';
-      sourceBuffer.addEventListener('updateend', flushQueue);
-      connectWebSocket();
+      sourceBuffer.addEventListener('updateend', function() {
+        if (gen === streamGen) onUpdateEnd();
+      });
+      sourceBuffer.addEventListener('error', function() {
+        if (gen === streamGen) scheduleRestart('Decoder error.');
+      });
+      connectWebSocket(gen);
     });
   }
 
+  function connectWebSocket(gen) {
+    var wsPort = (parseInt(location.port) || 80) + 1;
+    var sock = new WebSocket('ws://' + location.hostname + ':' + wsPort);
+    ws = sock;
+    sock.binaryType = 'arraybuffer';
+
+    sock.onopen = function() {
+      if (gen === streamGen) showStreamMsg('Waiting for video…');
+    };
+
+    sock.onmessage = function(event) {
+      if (gen !== streamGen) return;
+      lastMsgAt = Date.now();
+      wsError.style.display = 'none';
+      queue.push(new Uint8Array(event.data));
+      flushQueue();  // play/pause is liveEdge()'s job
+    };
+
+    sock.onclose = function() {
+      if (gen === streamGen) scheduleRestart('Stream disconnected.');
+    };
+
+    sock.onerror = function() { /* onclose follows */ };
+  }
+
+  // Played media kept behind the playhead. The preview is live with no
+  // seeking back, so it needs little. Game footage runs at ~70 Mbps (~9 MB
+  // per fragment), so the old 30 s was ~270 MB: more than browsers will
+  // buffer, and Safari only evicts media >30 s old on its own.
+  var BACK_MAX = 8;    // s behind the playhead that triggers a trim
+  var BACK_KEEP = 4;   // s left behind the playhead after a trim
+
+  function onUpdateEnd() {
+    if (!sourceBuffer || sourceBuffer.updating) return;
+    try {
+      var b = sourceBuffer.buffered;
+      if (b.length && video.currentTime - b.start(0) > BACK_MAX) {
+        sourceBuffer.remove(b.start(0), video.currentTime - BACK_KEEP);
+        return;  // updateend fires again when the removal is done
+      }
+    } catch (e) {}
+    flushQueue();
+  }
+
   function flushQueue() {
-    if (queue.length === 0 || !sourceBuffer || sourceBuffer.updating) { appending = false; return; }
-    appending = true;
+    if (!sourceBuffer || sourceBuffer.updating || queue.length === 0) return;
     var chunk = queue.shift();
     try {
       sourceBuffer.appendBuffer(chunk);
     } catch (e) {
-      if (e.name === 'QuotaExceededError' && sourceBuffer.buffered.length > 0) {
-        var start = sourceBuffer.buffered.start(0);
-        var end = sourceBuffer.buffered.end(0);
-        if (end - start > 10) sourceBuffer.remove(start, end - 5);
+      if (e.name === 'QuotaExceededError' && sourceBuffer.buffered.length > 0 &&
+          video.currentTime - sourceBuffer.buffered.start(0) > 2) {
+        reportPlayer('quota', 'buffer full; dropping played media');
+        queue.unshift(chunk);
+        sourceBuffer.remove(sourceBuffer.buffered.start(0), video.currentTime - 1);
+      } else {
+        scheduleRestart('Player error (' + e.name + ').');
       }
     }
   }
 
-  function appendChunk(data) {
-    queue.push(data);
-    if (!appending && sourceBuffer && !sourceBuffer.updating) flushQueue();
+  // ---- live edge ----
+  // Media arrives in whole ~1 s fragments (one GOP each), so the buffer ahead
+  // of the playhead is a sawtooth that drops by ~1 s between arrivals. Keep
+  // it from reaching zero: start (and resume after running low) only with
+  // LIVE_TARGET buffered, and pause to rebuffer below LIVE_LOW. Catch up
+  // when more than LIVE_MAX_LAG behind. Runs on a timer: checking right after
+  // an append never works, because the SourceBuffer is still updating then.
+  var LIVE_TARGET = 1.5;   // s buffered ahead when starting / resuming / after a catch-up
+  var LIVE_LOW = 0.3;      // s ahead below which playback pauses to rebuffer (> one tick)
+  var LIVE_MAX_LAG = 3.0;  // s behind the newest media before catching up
+  var lastSeek = 0;
+  var holding = true;      // waiting for LIVE_TARGET of buffer before (re)starting
+
+  // Seconds buffered ahead of the playhead, or null before it has joined.
+  function playerLag() {
+    try {
+      var b = sourceBuffer && sourceBuffer.buffered;
+      if (b && b.length && video.currentTime >= b.start(b.length - 1) - 0.05) {
+        return b.end(b.length - 1) - video.currentTime;
+      }
+    } catch (e) {}
+    return null;
   }
 
-  function connectWebSocket() {
-    var wsPort = (parseInt(location.port) || 80) + 1;
-    ws = new WebSocket('ws://' + location.hostname + ':' + wsPort);
-    ws.binaryType = 'arraybuffer';
+  function liveEdge() {
+    if (!sourceBuffer || sourceBuffer.updating ||
+        !mediaSource || mediaSource.readyState !== 'open') return;
+    var b;
+    try { b = sourceBuffer.buffered; } catch (e) { return; }
+    if (!b.length) return;
+    var t = video.currentTime;
+    var lastStart = b.start(b.length - 1);
+    var end = b.end(b.length - 1);
+    var now = Date.now();
 
-    ws.onopen = function() { wsError.style.display = 'none'; };
+    // Playhead before the newest contiguous data: a page that joined
+    // mid-stream (playhead at 0), or a gap where the server skipped fragments
+    // for a slow connection. Jump in once there is enough to play smoothly.
+    if (t < lastStart - 0.05) {
+      if (end - lastStart >= LIVE_TARGET && now - lastSeek > 500) {
+        lastSeek = now;
+        holding = false;
+        seekTo(end - LIVE_TARGET);
+        resume();
+      }
+      return;
+    }
 
-    ws.onmessage = function(event) {
-      appendChunk(new Uint8Array(event.data));
-      if (video.paused) video.play().catch(function() {});
-      // Rate-limit catch-up seeks to at most once per 2 s — on iOS, MSE seeks
-      // are expensive and seeking on every fragment stalls the decoder.
-      var now = Date.now();
-      if (now - lastSeek < 2000) return;
-      try {
-        if (sourceBuffer && !sourceBuffer.updating &&
-            mediaSource.readyState === 'open' &&
-            sourceBuffer.buffered.length > 0) {
-          var bufEnd = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
-          if (bufEnd - video.currentTime > 2.0) {
-            lastSeek = now;
-            video.currentTime = bufEnd - 0.3;
-          }
+    var ahead = end - t;
+    // Rate-limit catch-up seeks to one per 2 s — on iOS, MSE seeks are
+    // expensive and frequent seeks stall the decoder.
+    if (ahead > LIVE_MAX_LAG && now - lastSeek > 2000) {
+      lastSeek = now;
+      playerStats.catchUps++;
+      holding = false;
+      seekTo(end - LIVE_TARGET);
+      resume();
+      return;
+    }
+    if (!holding && ahead < LIVE_LOW) {
+      holding = true;
+      playerStats.stalls++;
+    } else if (holding && ahead >= LIVE_TARGET) {
+      holding = false;
+    }
+    // The <video> has autoplay, so enforce the hold explicitly.
+    if (holding) {
+      if (!video.paused) video.pause();
+    } else if (video.paused) {
+      resume();
+    }
+  }
+
+  // play(), recovering from the one refusal that would otherwise freeze the
+  // picture for good: a browser refusing unmuted playback that no click
+  // started. Fall back to muted playback; the button then offers Unmute.
+  function resume() {
+    var p = video.play();
+    if (!p || !p.catch) return;
+    p.catch(function(e) {
+      if (e && e.name === 'NotAllowedError' && !video.muted) {
+        setMuted(true);
+        reportPlayer('autoplay-blocked', 'unmuted play() refused; muted');
+        video.play().catch(function() {});
+      }
+    });
+  }
+
+  // ---- playback watchdog ----
+  // Media arriving is not the same as video playing: a browser can keep
+  // accepting fragments while the picture stays frozen (a wedged decoder, a
+  // gap it won't play across, a refused play()). If the playhead stops
+  // advancing while media keeps arriving, jump to the live edge once; if
+  // that doesn't get it moving, rebuild the player as a page reload would.
+  var STALL_NUDGE_MS = 4000;
+  var STALL_RESTART_MS = 8000;
+  var progressT = 0;      // currentTime at the previous tick
+  var progressAt = 0;     // when the playhead last advanced (or wasn't expected to)
+  var nudged = false;
+  var recoveries = 0;     // stall nudges + rebuilds since the page loaded
+
+  function checkProgress() {
+    var now = Date.now();
+    var step = video.currentTime - progressT;
+    progressT = video.currentTime;
+    // Playback moves the playhead ~0.25 s per tick. Seeks are not playback:
+    // seekTo() moves progressT along with them, and any other jump is ≥1.5 s.
+    if (step > 0 && step < 1.5) {
+      progressAt = now;
+      nudged = false;
+      return;
+    }
+    // Not expected to advance: the page is hidden (browsers pause or
+    // throttle it) or no media is arriving (checkPlayerHealth's case).
+    if (document.hidden || !lastMsgAt || now - lastMsgAt > 3000) {
+      progressAt = now;
+      return;
+    }
+    var stuck = now - progressAt;
+    if (stuck > STALL_RESTART_MS) {
+      scheduleRestart('Playback stalled.');
+    } else if (stuck > STALL_NUDGE_MS && !nudged) {
+      nudged = true;
+      recoveries++;   // one per stall; a rebuild is the same stall escalating
+      reportPlayer('stall', 'no playback for ' + (stuck / 1000).toFixed(1) + ' s; jumping to live edge');
+      jumpToLive();
+    }
+  }
+
+  function jumpToLive() {
+    try {
+      var b = sourceBuffer && sourceBuffer.buffered;
+      if (!b || !b.length) return;
+      var start = b.start(b.length - 1), end = b.end(b.length - 1);
+      lastSeek = Date.now();
+      holding = false;
+      seekTo(Math.max(start, end - LIVE_TARGET));
+      resume();
+    } catch (e) {}
+  }
+
+  // Every programmatic seek goes through here, so the watchdog never
+  // mistakes the jump for playback.
+  function seekTo(t) {
+    video.currentTime = t;
+    progressT = video.currentTime;
+  }
+
+  // A decode failure the SourceBuffer doesn't report. A stale event from a
+  // torn-down player has no video.error: the next load clears it.
+  video.addEventListener('error', function() {
+    if (video.error && mediaSource && isStreaming(currentPage) && !restartTimer) {
+      scheduleRestart('Video error (code ' + video.error.code + ').');
+    }
+  });
+
+  // ---- player event log ----
+  // Sends what the player was doing to the service log (journalctl -u
+  // magewell-capture), so a failure seen only in this browser can be
+  // diagnosed afterwards.
+  function playerSnapshot() {
+    var s = {
+      t: +video.currentTime.toFixed(2), paused: video.paused, rs: video.readyState,
+      err: video.error ? video.error.code + (video.error.message ? ' ' + video.error.message : '') : null,
+      ms: mediaSource ? mediaSource.readyState : null,
+      updating: sourceBuffer ? sourceBuffer.updating : null,
+      buf: [], queued: queue.length,
+      msgAgeMs: lastMsgAt ? Date.now() - lastMsgAt : null,
+      upMs: Date.now() - streamStartedAt,
+      holding: holding, muted: video.muted, hidden: document.hidden,
+      stalls: playerStats.stalls, catchUps: playerStats.catchUps, recoveries: recoveries
+    };
+    try {
+      var b = sourceBuffer && sourceBuffer.buffered;
+      for (var i = 0; b && i < b.length; i++) s.buf.push([+b.start(i).toFixed(2), +b.end(i).toFixed(2)]);
+      s.buf = s.buf.slice(-6);
+    } catch (e) {}
+    if (video.getVideoPlaybackQuality) {
+      var q = video.getVideoPlaybackQuality();
+      s.frames = q.totalVideoFrames;
+      s.dropped = q.droppedVideoFrames;
+    }
+    return s;
+  }
+
+  function reportPlayer(event, detail) {
+    try {
+      fetch('/api/player-event', {
+        method: 'POST', keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          event: event, detail: detail || null, page: currentPage,
+          ua: navigator.userAgent, codec: chosenCodec,
+          managed: !!window.ManagedMediaSource, player: playerSnapshot()
+        })
+      }).catch(function() {});
+    } catch (e) {}
+  }
+
+  // ---- signal diagnostics ----
+  function fmtFps(fps) { return (Math.round(fps * 100) / 100).toString(); }
+
+  // data: any /api/status response. Returns rows [[label, html]] and
+  // alert chips [[text, 'bad'|'warn'|'ok']].
+  function diagModel(data) {
+    var sig = data.signal || {};
+    var st = data.stream;
+    var rows = [], chips = [];
+    var locked = false;
+
+    if (sig.source === 'synthetic') {
+      rows.push(['INPUT', 'synthetic test source']);
+      locked = true;
+    } else if (sig.error) {
+      rows.push(['INPUT', '<span class="bad">SDK unavailable: ' + escHtml(sig.error) + '</span>']);
+      chips.push(['SDK ERROR', 'warn']);
+    } else if (sig.video) {
+      var v = sig.video;
+      locked = v.locked;
+      if (!v.locked) {
+        rows.push(['INPUT', '<span class="bad">' + (v.state === 'NONE' ? 'no signal' : escHtml(String(v.state).toLowerCase())) + '</span>']);
+        chips.push(['NO SIGNAL', 'bad']);
+      } else {
+        rows.push(['INPUT', v.width + '×' + v.height + (v.interlaced ? 'i' : 'p') + fmtFps(v.fps) +
+          ' · ' + escHtml(v.color) + ' ' + escHtml(String(v.quant).toLowerCase()) + ' range']);
+      }
+      var l = sig.link;
+      if (l && l.valid && l.type === 'HDMI') {
+        rows.push(['LINK', (l.hdmi_mode ? 'HDMI' : 'DVI') + ' · ' + escHtml(l.pixel_encoding) + ' ' +
+          l.bit_depth + '-bit · VIC ' + l.vic + ' · ' +
+          (l.encrypted ? '<span class="bad">encrypted</span>' : 'not encrypted')]);
+        if (l.encrypted) chips.push(['ENCRYPTED', 'bad']);
+      }
+      var a = sig.audio;
+      if (a) {
+        rows.push(['AUDIO', a.present
+          ? (a.sample_rate / 1000) + ' kHz ' + a.bits + '-bit ' + (a.lpcm ? 'LPCM' : '<span class="bad">compressed</span>')
+          : '<span class="dim">none</span>']);
+      }
+    } else {
+      rows.push(['INPUT', '<span class="dim">reading…</span>']);
+    }
+
+    if (st) {
+      var p = st.picture;
+      if (p && p.y_max !== null && p.y_max !== undefined) {
+        rows.push(['PICTURE', p.black
+          ? '<span class="bad">black</span> (Y ' + p.y_min + '–' + p.y_max + ')'
+          : 'Y ' + p.y_min + '–' + p.y_max + ', avg ' + p.y_avg]);
+        if (p.black) chips.push(['BLACK', 'bad']);
+        if (p.audio_peak_db !== null && p.audio_peak_db !== undefined) {
+          rows.push(['SOUND', p.silent
+            ? '<span class="bad">silent</span> (peak ' + p.audio_peak_db + ' dB)'
+            : 'peak ' + p.audio_peak_db + ' dB']);
+          if (p.silent) chips.push(['SILENT', 'warn']);
         }
-      } catch (e) {}
-    };
+      } else if (p && p.error) {
+        rows.push(['PICTURE', '<span class="bad">' + escHtml(p.error) + '</span>']);
+      }
+      var s;
+      if (st.stalled_s) {
+        s = '<span class="bad">no video for ' + st.stalled_s + ' s</span>';
+        chips.push(['VIDEO STALLED', 'bad']);
+      } else {
+        s = 'last fragment ' + (st.last_fragment_age_s === null ? '—' : st.last_fragment_age_s + ' s ago') +
+            (st.mbps ? ' · ' + Math.round(st.mbps) + ' Mbps' : '') +
+            ' · ' + st.viewers + ' viewer' + (st.viewers === 1 ? '' : 's');
+      }
+      if (st.error) {
+        s += ' · <span class="bad">' + escHtml(st.error) + '</span>';
+        chips.push(['STREAM ERROR', 'bad']);
+      }
+      rows.push(['STREAM', s]);
 
-    ws.onclose = function() {
-      if (currentPage !== 'CAPTURING') return;
-      wsError.textContent = 'Stream disconnected. Reconnecting…';
-      wsError.style.display = 'block';
-      setTimeout(connectWebSocket, 2000);
-    };
+      if (isStreaming(currentPage)) {
+        var lag = playerLag();
+        var ps = lag === null ? 'waiting for video'
+          : lag.toFixed(1) + ' s buffered' + (holding ? ' (buffering)' : '');
+        ps += ' · ' + playerStats.stalls + ' rebuffer' + (playerStats.stalls === 1 ? '' : 's') +
+              ' · ' + playerStats.catchUps + ' catch-up' + (playerStats.catchUps === 1 ? '' : 's');
+        if (recoveries) ps += ' · <span class="warn">' + recoveries + ' stall' + (recoveries === 1 ? '' : 's') + ' recovered</span>';
+        if (st.skipped) ps += ' · <span class="bad">' + st.skipped + ' fragments skipped (slow connection)</span>';
+        rows.push(['PLAYER', ps]);
+      }
+    }
 
-    ws.onerror = function() { ws.close(); };
+    if (!chips.length && locked) chips.push(['OK', 'ok']);
+    return { rows: rows, chips: chips, snapshot: !!(st && st.picture && st.picture.snapshot) };
   }
+
+  function chipsHtml(chips) {
+    return chips.map(function(c) {
+      return '<span class="chip ' + c[1] + '">' + escHtml(c[0]) + '</span>';
+    }).join(' ');
+  }
+
+  function rowsHtml(rows) {
+    return rows.map(function(r) {
+      return '<div class="diag-row"><span class="diag-k">' + r[0] + '</span><span class="diag-v">' + r[1] + '</span></div>';
+    }).join('');
+  }
+
+  var snapLoading = false, lastSnapAt = 0;
+  function renderDiag(data) {
+    var model = diagModel(data);
+    diagChips.innerHTML = chipsHtml(model.chips);
+    diagRows.innerHTML = rowsHtml(model.rows);
+    var show = model.snapshot && !diagBody.hidden;
+    if (!model.snapshot) diagSnap.hidden = diagSnapLbl.hidden = true;  // shown on first load
+    var now = Date.now();
+    if (show && !snapLoading && now - lastSnapAt > 2000) {
+      snapLoading = true;
+      lastSnapAt = now;
+      diagSnap.src = '/api/snapshot.jpg?t=' + now;
+    }
+  }
+  diagSnap.addEventListener('load', function() {
+    snapLoading = false;
+    diagSnap.hidden = diagSnapLbl.hidden = false;
+  });
+  diagSnap.addEventListener('error', function() { snapLoading = false; });
+
+  // Panel open by default when monitoring, collapsed while capturing;
+  // the choice is remembered per mode.
+  function diagPrefKey() { return 'diagCollapsed.' + currentPage; }
+  function applyDiagCollapsed() {
+    var collapsed = currentPage === 'CAPTURING';
+    try {
+      var v = localStorage.getItem(diagPrefKey());
+      if (v !== null) collapsed = v === '1';
+    } catch (e) {}
+    diagBody.hidden = collapsed;
+    diagToggle.setAttribute('aria-expanded', String(!collapsed));
+    diagToggle.textContent = collapsed ? 'Signal ▸' : 'Signal ▾';
+  }
+  diagToggle.addEventListener('click', function() {
+    var collapsed = !diagBody.hidden;
+    try { localStorage.setItem(diagPrefKey(), collapsed ? '1' : '0'); } catch (e) {}
+    applyDiagCollapsed();
+  });
 
   // ---- helpers ----
   async function apiCall(path) {

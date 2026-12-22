@@ -32,12 +32,48 @@ SYNTHETIC_SIGNAL: tuple[int, int, float, bool] = (320, 240, 30.0, False)
 # Signal probe
 # ---------------------------------------------------------------------------
 
-def probe_signal() -> tuple[int, int, float, bool]:
-    """Return (width, height, fps, interlaced) from the live input, or fallback.
+def _name(value) -> str:
+    return getattr(value, "name", str(value))
+
+
+def signal_params(
+    sig: magewell.Signal | None,
+    audio: magewell.AudioSignal | None = None,
+) -> tuple[int, int, float, bool]:
+    """Return (width, height, fps, interlaced) for ffmpeg from a signal
+    reading, or the 1080p60 fallback when there is no locked signal.
 
     Audio is always stereo on this hardware (Magewell USB, UAC 2ch limit).
     Prints detected signal info so the operator can verify before capture.
     Warns if compressed audio is detected (source changed away from LPCM).
+    """
+    if sig is None or not sig.locked:
+        state = "unreadable" if sig is None else _name(sig.state)
+        print(f"[probe] no locked signal (state={state}); using fallback",
+              file=sys.stderr)
+        return FALLBACK_WIDTH, FALLBACK_HEIGHT, FALLBACK_FPS, False
+
+    print(f"[probe] detected: {sig}")
+    print(f"  color={_name(sig.color_format)}  quant={_name(sig.quant_range)}  "
+          f"sat={_name(sig.sat_range)}  frame={_name(sig.frame_type)}")
+
+    if audio is None:
+        print("  audio: (could not read)", file=sys.stderr)
+    elif not audio.lpcm:
+        print(f"  audio: WARNING: compressed bitstream detected ({audio}); "
+              f"expected LPCM (check source audio settings).", file=sys.stderr)
+    else:
+        print(f"  audio: {audio}")
+
+    return sig.width, sig.height, sig.fps, sig.interlaced
+
+
+def probe_signal() -> tuple[int, int, float, bool]:
+    """One-shot SDK probe → :func:`signal_params`.
+
+    monitor.py holds the SDK channel open for its lifetime and probes through
+    that handle instead; while it runs, this one-shot probe fails and falls
+    back (see magewell.Channel).
     """
     try:
         sig = magewell.read_signal()
@@ -45,26 +81,13 @@ def probe_signal() -> tuple[int, int, float, bool]:
         print(f"[probe] SDK read failed ({exc}); using fallback", file=sys.stderr)
         return FALLBACK_WIDTH, FALLBACK_HEIGHT, FALLBACK_FPS, False
 
-    if not sig.locked:
-        print(f"[probe] no locked signal (state={sig.state.name}); using fallback",
-              file=sys.stderr)
-        return FALLBACK_WIDTH, FALLBACK_HEIGHT, FALLBACK_FPS, False
-
-    print(f"[probe] detected: {sig}")
-    print(f"  color={sig.color_format.name}  quant={sig.quant_range.name}  "
-          f"sat={sig.sat_range.name}  frame={sig.frame_type.name}")
-
-    try:
-        audio = magewell.read_audio_signal()
-        if not audio.lpcm:
-            print(f"  audio: WARNING: compressed bitstream detected ({audio}); "
-                  f"expected LPCM (check source audio settings).", file=sys.stderr)
-        else:
-            print(f"  audio: {audio}")
-    except magewell.MWError:
-        print("  audio: (could not read)", file=sys.stderr)
-
-    return sig.width, sig.height, sig.fps, sig.interlaced
+    audio = None
+    if sig.locked:
+        try:
+            audio = magewell.read_audio_signal()
+        except magewell.MWError:
+            audio = None
+    return signal_params(sig, audio)
 
 
 # ---------------------------------------------------------------------------
@@ -229,10 +252,7 @@ def build_monitor_cmd(
     Pass synthetic=True to use lavfi sources + libx264 (no hardware/NVENC).
     """
     cmd: list[str] = ["ffmpeg", "-hide_banner"]
-    if synthetic:
-        cmd += build_lavfi_input_args(width, height, fps)
-    else:
-        cmd += build_input_args(width, height, fps, video_device, audio_device)
+    cmd += _monitor_input_args(width, height, fps, video_device, audio_device, synthetic)
 
     encode = build_software_encode_args(fps) if synthetic else build_encode_args(fps)
     cmd += encode
@@ -240,13 +260,46 @@ def build_monitor_cmd(
         "-movflags", "+frag_keyframe+empty_moov+default_base_moof+global_sidx",
         str(output),
     ]
-    cmd += encode
-    cmd += [
-        "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
-        "-f", "mp4", pipe_fd,
-    ]
-
+    cmd += _preview_output_args(encode, pipe_fd)
     return cmd
+
+
+def build_preview_cmd(
+    width: int,
+    height: int,
+    fps: float,
+    interlaced: bool,
+    pipe_fd: int | str = "pipe:1",
+    video_device: str = VIDEO_DEVICE,
+    audio_device: str = AUDIO_DEVICE,
+    synthetic: bool = False,
+) -> list[str]:
+    """Build ffmpeg argv for monitor mode: the preview output of
+    :func:`build_monitor_cmd` on its own — one encode to the fMP4 pipe, no
+    session file, one NVENC session."""
+    cmd: list[str] = ["ffmpeg", "-hide_banner"]
+    cmd += _monitor_input_args(width, height, fps, video_device, audio_device, synthetic)
+    encode = build_software_encode_args(fps) if synthetic else build_encode_args(fps)
+    cmd += _preview_output_args(encode, pipe_fd)
+    return cmd
+
+
+def _monitor_input_args(
+    width: int, height: int, fps: float,
+    video_device: str, audio_device: str, synthetic: bool,
+) -> list[str]:
+    if synthetic:
+        return build_lavfi_input_args(width, height, fps)
+    return build_input_args(width, height, fps, video_device, audio_device)
+
+
+def _preview_output_args(encode: list[str], pipe_fd: int | str) -> list[str]:
+    """Fragmented MP4 to a pipe: init segment (ftyp+moov) then one moof+mdat
+    per keyframe — the structure preview_stream.StreamBroadcaster expects."""
+    return encode + [
+        "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+        "-f", "mp4", str(pipe_fd),
+    ]
 
 
 def build_extract_cmd(

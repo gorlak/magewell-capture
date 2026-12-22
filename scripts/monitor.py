@@ -2,13 +2,19 @@
 """monitor.py — session lifecycle: INDEX → CAPTURING → FINALIZING → INDEX.
 
 HTTP (:8090) serves the web UI, static files, and JSON API.
-WebSocket (:8091) streams fMP4 video during CAPTURING only.
+WebSocket (:8091) streams fMP4 video during CAPTURING and MONITORING.
 
 State machine:
     INDEX → CAPTURING      (POST /api/start)
+    INDEX → MONITORING     (POST /api/monitor/start — preview only, no session file)
+    MONITORING → INDEX     (POST /api/monitor/stop)
+    MONITORING → CAPTURING (POST /api/start)
     CAPTURING → FINALIZING (POST /api/complete — background extraction)
     CAPTURING → INDEX      (POST /api/abort)
     FINALIZING → INDEX     (automatic on extraction completion)
+
+Signal diagnostics (SDK input status + decoded-picture checks) are reported in
+every state via /api/status and /api/signal; see diagnostics.py.
 
 See DECISIONS.md for design rationale.
 
@@ -19,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import json
 import logging
 import re
@@ -38,10 +45,14 @@ from capture_shared import (
     SYNTHETIC_SIGNAL,
     build_extract_cmd,
     build_monitor_cmd,
+    build_preview_cmd,
     make_output_path,
     make_recording_path,
     probe_signal,
+    signal_params,
 )
+from diagnostics import SignalPoller, StreamAnalyzer
+from preview_stream import StreamBroadcaster
 
 DEFAULT_PORT = 8090
 WS_PORT_OFFSET = 1
@@ -73,6 +84,7 @@ _DEFAULT_STORAGE_DIR = _REPO_ROOT / "storage"
 
 class AppState(Enum):
     INDEX      = "INDEX"
+    MONITORING = "MONITORING"
     CAPTURING  = "CAPTURING"
     FINALIZING = "FINALIZING"
 
@@ -201,6 +213,17 @@ class AppContext:
     # Overridable in tests to avoid 45+10 second waits.
     _SIGINT_TIMEOUT: float = 45.0
     _SIGKILL_TIMEOUT: float = 10.0
+    # Monitor mode has no file to finalize, so it doesn't wait long for ffmpeg.
+    _MONITOR_SIGINT_TIMEOUT: float = 3.0
+
+    # No preview fragment for this long, while the input is locked (or its
+    # state is unknown), means the pipeline has stopped. Observed failure: the
+    # UVC stream dies with USB errors when the source changes mode, and ffmpeg
+    # blocks forever in its V4L2 read without exiting.
+    STALL_SECONDS: float = 20.0
+    _WATCHDOG_INTERVAL: float = 2.0
+    _RESTART_BACKOFF_MIN: float = 2.0
+    _RESTART_BACKOFF_MAX: float = 30.0
 
     def __init__(
         self, sessions_dir: Path, storage_dir: Path | None = None, synthetic: bool = False,
@@ -210,37 +233,98 @@ class AppContext:
         self.synthetic = synthetic
         self.app_state = AppState.INDEX
         self.broadcaster = StreamBroadcaster()
-        # set during CAPTURING
-        self.session: SessionState | None = None
-        self.session_file: Path | None = None
-        self.meta_path: Path | None = None
-        self.signal_info: tuple[int, int, float, bool] | None = None
-        self.started_at: datetime | None = None
+        # diagnostics (started by start_background; the poller only on hardware)
+        self.poller: SignalPoller | None = None
+        self.analyzer = StreamAnalyzer(self.broadcaster)
+        # set while ffmpeg runs (CAPTURING or MONITORING)
         self.proc: asyncio.subprocess.Process | None = None
+        self.signal_info: tuple[int, int, float, bool] | None = None
+        self._ffmpeg_started_at: float | None = None
+        self._ffmpeg_tail: collections.deque[str] = collections.deque(maxlen=20)
         self._pipe_task: asyncio.Task | None = None
         self._stderr_task: asyncio.Task | None = None
         self._stall_task: asyncio.Task | None = None
         self._ffmpeg_watcher_task: asyncio.Task | None = None
+        self._video_watchdog_task: asyncio.Task | None = None
         self._stopping_ffmpeg: bool = False
+        # set during CAPTURING
+        self.session: SessionState | None = None
+        self.session_file: Path | None = None
+        self.meta_path: Path | None = None
+        self.started_at: datetime | None = None
+        # set during MONITORING
+        self._monitor_task: asyncio.Task | None = None
+        self.monitor_info: dict = {}
         # set during FINALIZING
         self.finalize_task: asyncio.Task | None = None
         self._finalize_progress: dict = {}
         # per-recording transfer state (filename → state dict), persists in memory
         self._transfers: dict[str, dict] = {}
 
+    # ---- background diagnostics ----
+
+    def start_background(self) -> None:
+        """Start the signal poller (hardware only) and the stream analyzer."""
+        if not self.synthetic and self.poller is None:
+            self.poller = SignalPoller()
+            self.poller.start()
+        self.analyzer.start()
+
+    async def stop_background(self) -> None:
+        await self.analyzer.stop()
+        if self.poller is not None:
+            await self.poller.stop()
+
     # ---- status ----
 
     def status_dict(self) -> dict:
         if self.app_state is AppState.INDEX:
-            return {"state": "INDEX", **self._file_listing()}
-        if self.app_state is AppState.CAPTURING:
+            d = {"state": "INDEX", **self._file_listing()}
+        elif self.app_state is AppState.MONITORING:
+            d = {"state": "MONITORING", **self.monitor_info}
+        elif self.app_state is AppState.CAPTURING:
             assert self.session is not None
             d = self.session.to_dict()
             session_state = d.pop("state")
-            return {"state": "CAPTURING", "session_state": session_state, **d}
-        if self.app_state is AppState.FINALIZING:
-            return {"state": "FINALIZING", **self._finalize_progress}
-        return {"state": "UNKNOWN"}
+            d = {"state": "CAPTURING", "session_state": session_state, **d}
+        elif self.app_state is AppState.FINALIZING:
+            d = {"state": "FINALIZING", **self._finalize_progress}
+        else:
+            d = {"state": "UNKNOWN"}
+        return {**d, **self.diagnostics_dict()}
+
+    def diagnostics_dict(self) -> dict:
+        """What the capture card is receiving (SDK) and what the stream shows."""
+        if self.synthetic:
+            sig: dict = {"source": "synthetic"}
+        elif self.poller is not None:
+            sig = self.poller.status_dict()
+        else:
+            sig = {"source": "unavailable", "error": "signal poller not running"}
+
+        stream = None
+        if self.proc is not None and self.app_state in (AppState.CAPTURING, AppState.MONITORING):
+            stall = self._video_stall_seconds()
+            stream = {
+                **self.broadcaster.status_dict(),
+                "stalled_s": round(stall) if stall is not None else None,
+                "picture": self.analyzer.status_dict(),
+            }
+        return {"signal": sig, "stream": stream}
+
+    def _video_stall_seconds(self) -> float | None:
+        """Seconds without a preview fragment, if that counts as a stall."""
+        if self.proc is None or self._ffmpeg_started_at is None:
+            return None
+        ref = self.broadcaster.last_fragment_at or self._ffmpeg_started_at
+        quiet = time.monotonic() - ref
+        if quiet < self.STALL_SECONDS:
+            return None
+        # No input to capture is not a pipeline fault.
+        reading = self.poller.reading if self.poller is not None else None
+        if reading is not None and not reading.signal.locked:
+            return None
+        return quiet
 
     def _file_listing(self) -> dict:
         sessions: list[dict] = []
@@ -387,12 +471,39 @@ class AppContext:
 
     # ---- capture lifecycle ----
 
+    async def _probe_signal(self) -> tuple[int, int, float, bool]:
+        """(width, height, fps, interlaced) for the next ffmpeg run.
+
+        Goes through the poller's held SDK channel when it is running: while
+        it holds the channel, a one-shot probe would fail (MW_FAILED)."""
+        if self.synthetic:
+            return SYNTHETIC_SIGNAL
+        if self.poller is not None:
+            reading = await self.poller.poll_once()
+            if reading is None:
+                return signal_params(None)
+            return signal_params(reading.signal, reading.audio)
+        return await asyncio.to_thread(probe_signal)
+
+    async def _spawn_ffmpeg(self, cmd: list[str]) -> None:
+        """Start ffmpeg with a fresh preview stream, plus its reader tasks."""
+        self.broadcaster.reset()
+        self._ffmpeg_tail.clear()
+        self.proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        self._stopping_ffmpeg = False
+        self._ffmpeg_started_at = time.monotonic()
+        self._pipe_task = asyncio.create_task(self._read_pipe())
+        self._stderr_task = asyncio.create_task(self._log_stderr())
+
     async def start_ffmpeg(self) -> None:
         """Probe signal, start ffmpeg, initialise session, → CAPTURING."""
-        if self.synthetic:
-            width, height, fps, interlaced = SYNTHETIC_SIGNAL
-        else:
-            width, height, fps, interlaced = probe_signal()
+        if self.app_state is AppState.MONITORING:
+            await self.stop_monitoring()
+        width, height, fps, interlaced = await self._probe_signal()
         self.signal_info = (width, height, fps, interlaced)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
 
@@ -405,32 +516,114 @@ class AppContext:
         print(f"\n[monitor] session file: {session_file}")
         print(f"[monitor] cmd: {' '.join(cmd)}\n")
 
-        self.proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-
+        await self._spawn_ffmpeg(cmd)
         self.session = SessionState(time.monotonic())
-        self._stopping_ffmpeg = False
 
         self._write_meta()
 
-        self._pipe_task = asyncio.create_task(self._read_pipe())
-        self._stderr_task = asyncio.create_task(self._log_stderr())
         self._stall_task = asyncio.create_task(self._stall_detector())
         self._ffmpeg_watcher_task = asyncio.create_task(self._watch_ffmpeg_exit())
+        self._video_watchdog_task = asyncio.create_task(self._capture_video_watchdog())
 
         self.app_state = AppState.CAPTURING
+
+    # ---- monitor mode (preview only) ----
+
+    async def start_monitoring(self) -> None:
+        """Start a preview-only ffmpeg (no session file), → MONITORING.
+
+        Unlike a capture, a monitor restarts ffmpeg by itself when it exits or
+        its video stalls — there is nothing on disk to protect."""
+        assert self.app_state is AppState.INDEX
+        self.monitor_info = {"restarts": 0, "note": None}
+        await self._spawn_preview()
+        self.app_state = AppState.MONITORING
+        self._monitor_task = asyncio.create_task(self._monitor_loop())
+
+    async def _spawn_preview(self) -> None:
+        width, height, fps, interlaced = await self._probe_signal()
+        self.signal_info = (width, height, fps, interlaced)
+        cmd = build_preview_cmd(width, height, fps, interlaced, synthetic=self.synthetic)
+        print(f"\n[monitor] preview-only cmd: {' '.join(cmd)}\n")
+        await self._spawn_ffmpeg(cmd)
+
+    async def _wait_for_preview_failure(self) -> str:
+        assert self.proc is not None
+        exited = asyncio.create_task(self.proc.wait())
+        try:
+            while True:
+                done, _ = await asyncio.wait({exited}, timeout=self._WATCHDOG_INTERVAL)
+                if done:
+                    tail = self._ffmpeg_tail[-1] if self._ffmpeg_tail else ""
+                    return f"ffmpeg exited (rc={self.proc.returncode}){': ' + tail if tail else ''}"
+                stall = self._video_stall_seconds()
+                if stall is not None:
+                    return f"no video for {stall:.0f} s"
+        finally:
+            exited.cancel()
+
+    async def _monitor_loop(self) -> None:
+        backoff = self._RESTART_BACKOFF_MIN
+        while True:
+            run_started = time.monotonic()
+            reason = await self._wait_for_preview_failure()
+            print(f"[monitor] preview failed ({reason}); restarting", file=sys.stderr)
+            await self.stop_ffmpeg(sigint_timeout=self._MONITOR_SIGINT_TIMEOUT)
+            if time.monotonic() - run_started > 60:
+                backoff = self._RESTART_BACKOFF_MIN  # it had been healthy for a while
+            self.monitor_info["restarts"] += 1
+            while True:
+                self.monitor_info["note"] = f"{reason} — restarting in {backoff:.0f} s"
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, self._RESTART_BACKOFF_MAX)
+                try:
+                    await self._spawn_preview()
+                    break
+                except Exception as exc:
+                    reason = f"restart failed: {exc}"
+            self.monitor_info["note"] = f"restarted after: {reason}"
+
+    async def stop_monitoring(self) -> None:
+        """Stop the preview-only ffmpeg, → INDEX."""
+        assert self.app_state is AppState.MONITORING
+        if self._monitor_task is not None:
+            self._monitor_task.cancel()
+            await asyncio.gather(self._monitor_task, return_exceptions=True)
+            self._monitor_task = None
+        await self.stop_ffmpeg(sigint_timeout=self._MONITOR_SIGINT_TIMEOUT)
+        self._reset_capture()
+        self.monitor_info = {}
+        self.app_state = AppState.INDEX
 
     def _set_stop_phase(self, phase: str) -> None:
         if self._finalize_progress.get("step") == "stopping_ffmpeg":
             self._finalize_progress["stop_phase"] = phase
 
-    async def stop_ffmpeg(self) -> None:
-        """Send SIGINT, let _pipe_task drain stdout, wait for exit."""
+    async def _cancel_ffmpeg_tasks(self) -> None:
+        tasks = [t for t in (self._pipe_task, self._stderr_task, self._stall_task,
+                             self._ffmpeg_watcher_task, self._video_watchdog_task)
+                 if t is not None and t is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._pipe_task = self._stderr_task = self._stall_task = None
+        self._ffmpeg_watcher_task = self._video_watchdog_task = None
+
+    async def stop_ffmpeg(self, sigint_timeout: float | None = None) -> None:
+        """Send SIGINT, let _pipe_task drain stdout, wait for exit.
+
+        Always ends with the preview stream reset (viewers disconnected)."""
+        try:
+            await self._stop_ffmpeg_process(sigint_timeout)
+        finally:
+            self.broadcaster.reset()
+
+    async def _stop_ffmpeg_process(self, sigint_timeout: float | None) -> None:
         if self.proc is None or self.proc.returncode is not None:
+            await self._cancel_ffmpeg_tasks()
             return
+        sigint_timeout = self._SIGINT_TIMEOUT if sigint_timeout is None else sigint_timeout
 
         # Set flag first: _read_pipe now drains without broadcasting, so there is
         # no gap where stdout goes unread between pipe_task cancel and a drain task
@@ -448,7 +641,7 @@ class AppContext:
               file=sys.stderr)
         t0 = time.monotonic()
         try:
-            await asyncio.wait_for(self.proc.wait(), timeout=self._SIGINT_TIMEOUT)
+            await asyncio.wait_for(self.proc.wait(), timeout=sigint_timeout)
             elapsed = time.monotonic() - t0
             rc = self.proc.returncode
             print(f"[monitor] ffmpeg exited (rc={rc}) in {elapsed:.1f} s", file=sys.stderr)
@@ -476,13 +669,7 @@ class AppContext:
                 await asyncio.gather(self._pipe_task, return_exceptions=True)
                 self._pipe_task = None
 
-        for task in [self._stderr_task, self._stall_task, self._ffmpeg_watcher_task]:
-            if task:
-                task.cancel()
-        tasks = [t for t in [self._stderr_task, self._stall_task, self._ffmpeg_watcher_task] if t]
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._stderr_task = self._stall_task = self._ffmpeg_watcher_task = None
+        await self._cancel_ffmpeg_tasks()
 
     async def complete_capture(self) -> dict:
         """Close any open segment, → FINALIZING. Raises ValueError if no segments."""
@@ -672,12 +859,15 @@ class AppContext:
         self.signal_info = None
         self.started_at = None
         self.proc = None
+        self._ffmpeg_started_at = None
         self._pipe_task = None
         self._stderr_task = None
         self._stall_task = None
         self._ffmpeg_watcher_task = None
+        self._video_watchdog_task = None
         self._stopping_ffmpeg = False
         self.finalize_task = None
+        self.broadcaster.reset()
 
     # ---- background task coroutines ----
 
@@ -715,6 +905,7 @@ class AppContext:
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if not text:
                     continue
+                self._ffmpeg_tail.append(text)
                 print(f"[ffmpeg] {text}")
                 if self.session:
                     for pat in _WARN_PATTERNS:
@@ -770,6 +961,29 @@ class AppContext:
         except asyncio.CancelledError:
             pass
 
+    async def _capture_video_watchdog(self) -> None:
+        """Warn (once per stall) when video stops arriving during a capture.
+
+        Captures are not restarted automatically: the session file and its
+        marks belong to this ffmpeg run. The live condition is also reported
+        in /api/status (stream.stalled_s) for the page to show."""
+        warned = False
+        try:
+            while True:
+                await asyncio.sleep(self._WATCHDOG_INTERVAL)
+                stall = self._video_stall_seconds()
+                if stall is None:
+                    warned = False
+                elif not warned and self.session:
+                    warned = True
+                    self.session.add_warning(
+                        f"no video from the capture device for {stall:.0f} s while the "
+                        "input is locked — the capture has probably stopped; "
+                        "Complete or Abort, then start again"
+                    )
+        except asyncio.CancelledError:
+            pass
+
     async def _watch_ffmpeg_exit(self) -> None:
         """Detect unexpected ffmpeg exit and transition to INDEX."""
         assert self.proc
@@ -786,56 +1000,9 @@ class AppContext:
                     self._write_meta(aborted=True)
                 except Exception:
                     pass
-            for task in [self._pipe_task, self._stderr_task, self._stall_task]:
-                if task:
-                    task.cancel()
-            tasks = [t for t in [self._pipe_task, self._stderr_task, self._stall_task] if t]
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            await self._cancel_ffmpeg_tasks()
             self._reset_capture()
             self.app_state = AppState.INDEX
-
-
-# ---------------------------------------------------------------------------
-# Stream broadcaster
-# ---------------------------------------------------------------------------
-
-class StreamBroadcaster:
-    """Reads fMP4 data from ffmpeg pipe and fans out to WebSocket clients."""
-
-    def __init__(self) -> None:
-        self._clients: set[ServerConnection] = set()
-        self._init_segment: bytes | None = None
-
-    def add_client(self, ws: ServerConnection) -> None:
-        self._clients.add(ws)
-        if self._init_segment:
-            asyncio.ensure_future(self._send_to_client(ws, self._init_segment))
-
-    def remove_client(self, ws: ServerConnection) -> None:
-        self._clients.discard(ws)
-
-    async def feed(self, data: bytes) -> None:
-        if self._init_segment is None:
-            self._init_segment = data
-        dead: list[ServerConnection] = []
-        for client in list(self._clients):
-            try:
-                await asyncio.wait_for(client.send(data), timeout=2.0)
-            except Exception:
-                dead.append(client)
-        for c in dead:
-            self._clients.discard(c)
-
-    async def _send_to_client(self, ws: ServerConnection, data: bytes) -> None:
-        try:
-            await ws.send(data)
-        except Exception:
-            self._clients.discard(ws)
-
-    @property
-    def client_count(self) -> int:
-        return len(self._clients)
 
 
 # ---------------------------------------------------------------------------
@@ -891,7 +1058,7 @@ class HTTPServer:
                 await self._respond(writer, 200, json.dumps(ctx.status_dict()).encode())
 
             elif clean == "/api/start" and method == "POST":
-                if ctx.app_state is not AppState.INDEX:
+                if ctx.app_state not in (AppState.INDEX, AppState.MONITORING):
                     await self._respond(writer, 409, b'{"error":"capture already active"}')
                 else:
                     try:
@@ -901,6 +1068,42 @@ class HTTPServer:
                         await self._respond(
                             writer, 500, json.dumps({"error": str(exc)}).encode()
                         )
+
+            elif clean == "/api/monitor/start" and method == "POST":
+                if ctx.app_state is not AppState.INDEX:
+                    await self._respond(writer, 409, b'{"error":"not in INDEX"}')
+                else:
+                    try:
+                        await ctx.start_monitoring()
+                        await self._respond(writer, 200, json.dumps(ctx.status_dict()).encode())
+                    except Exception as exc:
+                        await ctx.stop_ffmpeg(sigint_timeout=ctx._MONITOR_SIGINT_TIMEOUT)
+                        ctx._reset_capture()
+                        await self._respond(
+                            writer, 500, json.dumps({"error": str(exc)}).encode()
+                        )
+
+            elif clean == "/api/monitor/stop" and method == "POST":
+                if ctx.app_state is not AppState.MONITORING:
+                    await self._respond(writer, 409, b'{"error":"not MONITORING"}')
+                else:
+                    await ctx.stop_monitoring()
+                    await self._respond(writer, 200, json.dumps(ctx.status_dict()).encode())
+
+            elif clean == "/api/signal":
+                await self._respond(writer, 200, json.dumps(ctx.diagnostics_dict()).encode())
+
+            elif clean == "/api/player-event" and method == "POST":
+                await self._handle_player_event(reader, writer, headers)
+
+            elif clean == "/api/snapshot.jpg":
+                streaming = ctx.app_state in (AppState.CAPTURING, AppState.MONITORING)
+                jpeg = ctx.analyzer.jpeg if streaming else None
+                if jpeg is None:
+                    await self._respond(writer, 404, b"no snapshot", "text/plain")
+                else:
+                    await self._respond(writer, 200, jpeg, "image/jpeg",
+                                        extra_headers={"Cache-Control": "no-store"})
 
             elif clean == "/api/complete" and method == "POST":
                 if ctx.app_state is not AppState.CAPTURING:
@@ -1006,6 +1209,40 @@ class HTTPServer:
                 await writer.wait_closed()
             except Exception:
                 pass
+
+    _PLAYER_EVENT_MAX_BYTES = 16 * 1024
+
+    async def _handle_player_event(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        headers: dict[str, str],
+    ) -> None:
+        """Log a browser player event (stall, recovery, error) to the service log.
+
+        A playback failure is only visible in the viewer's browser; this puts
+        it in the journal next to the server's own events, with the browser's
+        user agent and player state.
+        """
+        try:
+            length = int(headers.get("content-length", ""))
+        except ValueError:
+            length = 0
+        if not 0 < length <= self._PLAYER_EVENT_MAX_BYTES:
+            await self._respond(writer, 400, b'{"error":"expected a JSON body up to 16 KB"}')
+            return
+        try:
+            body = await asyncio.wait_for(reader.readexactly(length), timeout=5.0)
+            event = json.loads(body)
+            if not isinstance(event, dict):
+                raise ValueError("not an object")
+        except (asyncio.IncompleteReadError, ValueError):
+            await self._respond(writer, 400, b'{"error":"invalid JSON body"}')
+            return
+        peer = writer.get_extra_info("peername")
+        name = str(event.pop("event", "?"))[:40]
+        # json.dumps escapes control characters: one event, one log line.
+        print(f"[player {peer[0] if peer else '?'}] {name} "
+              f"{json.dumps(event, separators=(',', ':'), ensure_ascii=False)}")
+        await self._respond(writer, 200, b"{}")
 
     async def _handle_mark(
         self, writer: asyncio.StreamWriter, path_raw: str, direction: str
@@ -1180,13 +1417,16 @@ class HTTPServer:
         status: int,
         body: bytes,
         content_type: str = "application/json",
+        extra_headers: dict[str, str] | None = None,
     ) -> None:
         reason = HTTPStatus(status).phrase
+        extra = "".join(f"{k}: {v}\r\n" for k, v in (extra_headers or {}).items())
         writer.write((
             f"HTTP/1.1 {status} {reason}\r\n"
             f"Content-Type: {content_type}\r\n"
             f"Content-Length: {len(body)}\r\n"
             f"Access-Control-Allow-Origin: *\r\n"
+            f"{extra}"
             f"Connection: close\r\n"
             f"\r\n"
         ).encode() + body)
@@ -1228,15 +1468,12 @@ async def async_main(
     ctx = AppContext(sessions_dir, storage_dir=storage_dir, synthetic=synthetic)
 
     async def ws_handler(websocket: ServerConnection) -> None:
-        ctx.broadcaster.add_client(websocket)
-        print(f"[monitor] WS client connected ({ctx.broadcaster.client_count} total)")
+        print(f"[monitor] WS client connected ({ctx.broadcaster.client_count + 1} total)")
         try:
-            async for _ in websocket:
-                pass
+            await ctx.broadcaster.serve(websocket)
         except Exception:
             pass
         finally:
-            ctx.broadcaster.remove_client(websocket)
             print(f"[monitor] WS client disconnected ({ctx.broadcaster.client_count} total)")
 
     logging.getLogger("websockets").setLevel(logging.ERROR)
@@ -1244,6 +1481,7 @@ async def async_main(
     http_server = HTTPServer(ctx, port, ws_port)
     http_srv = await http_server.start()
     ws_server = await serve(ws_handler, "0.0.0.0", ws_port, close_timeout=1)
+    ctx.start_background()
 
     _host = socket.gethostname()
     if "." not in _host:
@@ -1270,12 +1508,15 @@ async def async_main(
 
     if ctx.app_state is AppState.CAPTURING:
         await ctx.abort_capture()
+    elif ctx.app_state is AppState.MONITORING:
+        await ctx.stop_monitoring()
     elif ctx.app_state is AppState.FINALIZING:
         if ctx.finalize_task:
             ctx.finalize_task.cancel()
             await asyncio.gather(ctx.finalize_task, return_exceptions=True)
         await ctx.stop_ffmpeg()
 
+    await ctx.stop_background()
     http_srv.close()
     ws_server.close()
     try:
@@ -1322,6 +1563,11 @@ def main() -> int:
 
     sessions_dir = args.sessions_dir or _DEFAULT_SESSIONS_DIR
     storage_dir = args.storage_dir or _DEFAULT_STORAGE_DIR
+
+    # Under systemd stdout is a pipe, which Python block-buffers: log lines
+    # reached the journal minutes late, stamped with the flush time and out
+    # of order with ffmpeg's. One line at a time keeps the timestamps true.
+    sys.stdout.reconfigure(line_buffering=True)
 
     print(f"[monitor] sessions dir:  {sessions_dir}")
     print(f"[monitor] storage dir:   {storage_dir}")

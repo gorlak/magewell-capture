@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 from websockets.asyncio.server import serve
 
 from monitor import AppContext, AppState, HTTPServer, SessionState, State, StreamBroadcaster
@@ -60,14 +61,7 @@ async def ws_server():
     broadcaster = StreamBroadcaster()
 
     async def handler(websocket):
-        broadcaster.add_client(websocket)
-        try:
-            async for _ in websocket:
-                pass
-        except Exception:
-            pass
-        finally:
-            broadcaster.remove_client(websocket)
+        await broadcaster.serve(websocket)
 
     server = await serve(handler, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
@@ -230,14 +224,21 @@ async def test_websocket_connects(ws_server):
     assert broadcaster.client_count == 0
 
 
-async def test_websocket_receives_broadcast(ws_server):
+def _box(box_type: bytes, payload: bytes = b"") -> bytes:
+    return (8 + len(payload)).to_bytes(4, "big") + box_type + payload
+
+
+INIT = _box(b"ftyp", b"isom") + _box(b"moov", b"m" * 16)
+FRAGMENT = _box(b"moof", b"f" * 12) + _box(b"mdat", b"d" * 40)
+
+
+async def test_websocket_receives_init_then_fragment(ws_server):
     broadcaster, port = ws_server
     async with connect(f"ws://127.0.0.1:{port}") as ws:
         await asyncio.sleep(0.1)
-        test_data = b"\x00\x00\x00\x1cftyp" + b"\x00" * 20
-        await broadcaster.feed(test_data)
-        msg = await asyncio.wait_for(ws.recv(), timeout=2.0)
-        assert msg == test_data
+        await broadcaster.feed(INIT + FRAGMENT)
+        assert await asyncio.wait_for(ws.recv(), timeout=2.0) == INIT
+        assert await asyncio.wait_for(ws.recv(), timeout=2.0) == FRAGMENT
 
 
 async def test_multiple_clients(ws_server):
@@ -246,11 +247,39 @@ async def test_multiple_clients(ws_server):
         async with connect(f"ws://127.0.0.1:{port}") as ws2:
             await asyncio.sleep(0.1)
             assert broadcaster.client_count == 2
-            test_data = b"test_chunk"
-            await broadcaster.feed(test_data)
-            msg1 = await asyncio.wait_for(ws1.recv(), timeout=2.0)
-            msg2 = await asyncio.wait_for(ws2.recv(), timeout=2.0)
-            assert msg1 == test_data
-            assert msg2 == test_data
+            await broadcaster.feed(INIT + FRAGMENT)
+            for ws in (ws1, ws2):
+                assert await asyncio.wait_for(ws.recv(), timeout=2.0) == INIT
+                assert await asyncio.wait_for(ws.recv(), timeout=2.0) == FRAGMENT
     await asyncio.sleep(0.1)
     assert broadcaster.client_count == 0
+
+
+async def test_late_joiner_gets_init_then_next_whole_fragment(ws_server):
+    """Regression: a viewer joining mid-stream used to get only the first raw
+    pipe read (a bare ftyp, no moov) followed by chunks starting mid-box."""
+    broadcaster, port = ws_server
+    stream = INIT + FRAGMENT + FRAGMENT
+    # Feed as awkward raw chunks, stopping mid-way through the third fragment.
+    partial = stream + FRAGMENT[:20]
+    for i in range(0, len(partial), 7):
+        await broadcaster.feed(partial[i:i + 7])
+    async with connect(f"ws://127.0.0.1:{port}") as ws:
+        assert await asyncio.wait_for(ws.recv(), timeout=2.0) == INIT
+        await broadcaster.feed(FRAGMENT[20:])  # completes the fragment in flight
+        assert await asyncio.wait_for(ws.recv(), timeout=2.0) == FRAGMENT
+
+
+async def test_reset_disconnects_viewers_and_forgets_init(ws_server):
+    broadcaster, port = ws_server
+    await broadcaster.feed(INIT + FRAGMENT)
+    async with connect(f"ws://127.0.0.1:{port}") as ws:
+        assert await asyncio.wait_for(ws.recv(), timeout=2.0) == INIT
+        broadcaster.reset()
+        with pytest.raises(ConnectionClosed):
+            await asyncio.wait_for(ws.recv(), timeout=2.0)
+    assert broadcaster.init_segment is None
+    new_init = _box(b"ftyp", b"new!") + _box(b"moov", b"n" * 8)
+    await broadcaster.feed(new_init)
+    async with connect(f"ws://127.0.0.1:{port}") as ws:
+        assert await asyncio.wait_for(ws.recv(), timeout=2.0) == new_init

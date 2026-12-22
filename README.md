@@ -117,15 +117,30 @@ Both scripts share the same signal probe and encoding logic via `capture_shared.
    fragmented MP4 stream piped to stdout.
 2. An asyncio HTTP server (`:8090`) serves the browser UI (`web/index.html`)
    and a small JSON API: `GET /api/status`, `GET /api/mark-in?t=`, `GET
-   /api/mark-out?t=`.
-3. An asyncio WebSocket server (`:8091`) reads the fMP4 pipe from ffmpeg and
-   fans each fragment out to all connected browser clients. Late-joining clients
-   receive the cached init segment (moov box) so playback starts immediately.
+   /api/mark-out?t=`, `GET /api/signal`, `GET /api/snapshot.jpg`.
+3. An asyncio WebSocket server (`:8091`) splits ffmpeg's fMP4 pipe into whole
+   MP4 boxes (`preview_stream.py`). Each viewer gets the current stream's init
+   segment and then one complete fragment per message. A viewer that joins
+   mid-stream (or reloads the page) starts at the next keyframe. When a
+   capture starts or stops, the viewers are disconnected and the page
+   reconnects to the new stream.
 4. The browser UI plays the live stream via MediaSource Extensions (MSE), shows
    a timecode overlay driven by `video.currentTime`, and displays a
    STANDBY/RECORDING badge. The Record button (or Space bar) sends mark-in and
    mark-out requests with the browser's current stream timestamp.
-5. On shutdown (Ctrl-C / SIGTERM), any open recording is closed, then ffmpeg
+5. **Signal diagnostics** (`diagnostics.py`) appear on every page. They show
+   what the card receives, as reported by the SDK: lock and timing, HDMI vs
+   DVI, the link encryption flag, pixel encoding and audio format. They also
+   show what is in the picture: a server-side decode of the latest fragment
+   gives black and silent detection plus a still frame. While running, the
+   monitor holds the SDK channel, so read `GET /api/signal` rather than
+   querying the SDK from another process.
+6. **Monitor mode** (the Monitor button) runs the preview without writing a
+   session file. Use it for checking cabling and signal paths. It restarts
+   ffmpeg automatically if the video stalls or ffmpeg exits. A capture shows
+   a "video stalled" alert instead, because restarting would split the
+   session.
+7. On shutdown (Ctrl-C / SIGTERM), any open recording is closed, then ffmpeg
    extracts each marked recording from the session file using stream-copy
    (`-c copy`) — no re-encode. Output files are named
    `session_YYYYMMDD_HHMMSS_N_starting_<offset>.mp4` where `<offset>` is the
