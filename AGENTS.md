@@ -25,3 +25,15 @@ uv run pytest -m "not virtual_device and not device" -v
 
 All tests in this tier must pass before a commit is finalised. Do not commit
 if any non-hardware test is failing.
+
+## Design record
+
+Architecture decisions are in `docs/adr/`, one per file, indexed in
+`docs/adr/README.md`. `DECISIONS.md` no longer exists; do not recreate it.
+
+- Before changing how something works, read the record that covers it.
+- A change that makes or alters an architecturally significant decision needs
+  a new record. `docs/adr/0000-record-architecture-decisions.md` says when and
+  how.
+- A change that moves, renames or removes code named in a record's
+  Implementation section updates that section in the same change.

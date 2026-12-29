@@ -8,7 +8,7 @@ Public API::
     audio = read_audio_signal()
 
 Importing this package does not load the library or touch hardware; that happens
-lazily on first call. See ``DECISIONS.md`` at the repo root.
+lazily on first call. See ``docs/adr/`` at the repo root (ADR-0001, ADR-0002).
 """
 
 from ._sdk import (

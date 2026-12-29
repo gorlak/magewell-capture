@@ -1,7 +1,7 @@
 """Shared logic for capture scripts (capture.py, monitor.py).
 
 Contains signal probing, ffmpeg command building, output path generation,
-and device/encoding constants. See DECISIONS.md § "Capture pipeline".
+and device/encoding constants. See docs/adr/ (ADR-0007, ADR-0014).
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pathlib import Path
 import magewell
 
 # ---------------------------------------------------------------------------
-# Defaults (from DECISIONS.md)
+# Defaults (see docs/adr/: ADR-0001, ADR-0014)
 # ---------------------------------------------------------------------------
 
 FALLBACK_WIDTH = 1920

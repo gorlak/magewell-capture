@@ -5,8 +5,8 @@
 The majority of this codebase was written with substantial assistance from
 agentic AI coding tools (Claude Code / Anthropic). The architecture,
 requirements, and key design decisions are human-directed and documented in
-[DECISIONS.md](DECISIONS.md). All code was reviewed and accepted by the human
-author before being committed.
+the [architecture decision log](adr/README.md). All code was reviewed and
+accepted by the human author before being committed.
 
 If you are evaluating this project for use in your own environment, treat it as
 you would any open-source project from a small team: read the code, review the

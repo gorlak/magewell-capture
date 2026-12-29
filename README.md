@@ -4,8 +4,10 @@ Headless HDMI capture + archival appliance built around a Magewell USB Capture
 HDMI Gen2. A `magewell` Python package wraps the Magewell MWCapture SDK (via
 ctypes) to read the live input signal; capture/encode is done by ffmpeg (NVENC).
 
-See **[DECISIONS.md](DECISIONS.md)** for the full design record, findings, and
-rationale, and **[ATTRIBUTIONS.md](ATTRIBUTIONS.md)** for third-party credits.
+See **[docs/adr/](docs/adr/README.md)** for the design record (one architecture
+decision per file, with its rationale and where it is implemented),
+**[docs/security.md](docs/security.md)** for the privilege model and network
+surface, and **[ATTRIBUTIONS.md](ATTRIBUTIONS.md)** for third-party credits.
 
 ## Layout
 
@@ -19,7 +21,8 @@ scripts/               capture scripts (run via the venv)
 sessions/              runtime scratch space — session and recording files (gitignored)
 storage/               transfer destination — create or symlink to your target (gitignored)
 Makefile               lifecycle management (make install / run / restart / clean / status)
-DECISIONS.md           design record
+docs/adr/              design record: one architecture decision per file
+docs/security.md       privilege model, network surface, reporting issues
 ATTRIBUTIONS.md        third-party / consulted-project credits
 ```
 

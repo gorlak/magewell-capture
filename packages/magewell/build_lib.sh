@@ -5,7 +5,7 @@
 # loads with a plain ctypes.CDLL (no RTLD_GLOBAL preload). No -dev packages are
 # required: we point the linker at the system *runtime* libs via LIBRARY_PATH.
 # This mirrors Magewell's gen_shared.sh linkage (CLIB="-lpthread -ldl -ludev
-# -lasound -lv4l2"). See DECISIONS.md §"The native .so".
+# -lasound -lv4l2"). See docs/adr/0003-build-native-library-locally.md.
 set -euo pipefail
 
 SDK_VER="${SDK_VER:-3.3.1.1515}"

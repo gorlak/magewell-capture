@@ -6,7 +6,7 @@ matching the detected format (with a 1920x1080@60 fallback), and runs the
 capture to a timestamped file in ~/Downloads.
 
 For monitored capture with browser preview and record control, see monitor.py.
-See DECISIONS.md § "Capture pipeline" for the design rationale.
+See docs/adr/ for the design rationale (ADR-0001, ADR-0007, ADR-0014).
 
 Usage:
     .venv/bin/python scripts/capture.py [--duration SECONDS] [--output-dir DIR]

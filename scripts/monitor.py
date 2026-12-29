@@ -10,7 +10,7 @@ State machine:
     CAPTURING → INDEX      (POST /api/abort)
     FINALIZING → INDEX     (automatic on extraction completion)
 
-See DECISIONS.md for design rationale.
+See docs/adr/ for design rationale.
 
 Usage:
     .venv/bin/python scripts/monitor.py [--sessions-dir DIR] [--port PORT]
@@ -59,7 +59,7 @@ _SESSION_NAME_RE   = re.compile(r"session_\d{8}_\d{6}\.mp4")
 _RECORDING_NAME_RE = re.compile(r"session_\d{8}_\d{6}_\d+_starting_(?:\d+h)?(?:\d+m)?\d+s\.mp4")
 _NAME_RE           = re.compile(r"session_\d{8}_\d{6}(?:_\d+_starting_(?:\d+h)?(?:\d+m)?\d+s)?\.mp4")
 
-# HEVC Main10 CQ21 @1080p60 ≈ 20 Mbps ≈ 10 GB/hr (measured; see DECISIONS.md)
+# HEVC Main10 CQ21 @1080p60 ≈ 20 Mbps ≈ 10 GB/hr (measured; see ADR-0007 in docs/adr/)
 _HEVC_BYTES_PER_HOUR = 10 * 1_000_000_000
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent

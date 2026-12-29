@@ -11,7 +11,7 @@ subset needed to probe a device before capture starts:
     MWGetAudioSignalStatus                          (audio input signal)
 
 All type widths, struct layouts, and prototypes are mirrored verbatim from the
-vendored SDK 3.3.1.1515 headers (see DECISIONS.md):
+vendored SDK 3.3.1.1515 headers (see ADR-0002 in docs/adr/):
   - WinTypes.h:  BOOLEAN = char (1 byte), DWORD = unsigned int (4)
   - MWCaptureExtension.h is wrapped in ``#pragma pack(1)`` → all structs here
     set ``_pack_ = 1`` (byte-packed, no padding).
